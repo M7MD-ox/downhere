@@ -204,8 +204,3 @@ export class ShareTargetHandler {
 }
 
 export const shareTargetHandler = new ShareTargetHandler();
-
-// Auto-initialize when loaded in browser
-if (typeof window !== 'undefined') {
-  shareTargetHandler.init();
-}

@@ -9,7 +9,7 @@
  * - Network-Only for /api/* requests so media extraction and status are always live
  */
 
-const CACHE_NAME = 'downhere-v10';
+const CACHE_NAME = 'downhere-v11';
 
 // Critical precache assets required for instant offline booting
 const PRECACHE_ASSETS = [
@@ -29,6 +29,8 @@ const PRECACHE_ASSETS = [
   '/js/dragdrop.js',
   '/js/clipboard.js',
   '/js/share-target.js',
+  '/js/muxer.js',
+  '/js/health.js',
   // Thmanyah Sans & Kracken local font assets
   '/fonts/Kracken-BLz2G.woff',
   '/fonts/thmanyahsans-Regular.otf',

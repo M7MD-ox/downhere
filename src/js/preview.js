@@ -172,7 +172,7 @@ export class MediaPreviewer {
     if (mediaType === 'video' || (data.formats?.video?.length && !data.items)) {
       this._renderVideoPreview(previewUrl, data.thumbnail);
     } else if (mediaType === 'audio') {
-      this._renderAudioPreview(previewUrl, data.thumbnail, data.duration);
+      this._renderAudioPreview(previewUrl || this.fallbackAudioUrl, data.thumbnail, data.duration);
     } else if (mediaType === 'photo' || mediaType === 'album' || data.items?.length) {
       this._renderPhotoPreview(data.items || [{ url: data.thumbnail || previewUrl }]);
     } else {
@@ -230,7 +230,7 @@ export class MediaPreviewer {
     } else if (mode === 'audio') {
       if (this.videoEl) this.videoEl.pause();
       if (this.currentData.formats?.audio?.length) {
-        this._renderAudioPreview(previewUrl, this.currentData.thumbnail, this.currentData.duration);
+        this._renderAudioPreview(this.fallbackAudioUrl || previewUrl, this.currentData.thumbnail, this.currentData.duration);
       }
     } else if (mode === 'video') {
       if (this.audioEl) this.audioEl.pause();

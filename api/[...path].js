@@ -14,6 +14,7 @@ import {
 import {
   VR_UA,
   ANDROID_UA,
+  IOS_UA,
   BROWSER_UA,
   timedTextXmlToSrt,
   extractMetaTags,
@@ -78,27 +79,52 @@ function detectPlatform(rawUrl) {
   return 'universal';
 }
 
-async function fetchYouTubeVisitorData(videoId) {
+async function fetchYouTubeEmbedContext(videoId) {
+  let apiKey = '';
+  let visitorData = '';
   try {
-    const res = await fetch(`https://www.youtube.com/watch?v=${videoId}`, {
-      headers: { 'User-Agent': BROWSER_UA, 'Accept-Language': 'en-US,en;q=0.9' },
-      signal: AbortSignal.timeout(4500),
+    const embRes = await fetch(`https://www.youtube.com/embed/${videoId}`, {
+      headers: { 'User-Agent': BROWSER_UA, Referer: 'https://www.google.com/' },
+      signal: AbortSignal.timeout(5000),
     });
-    if (!res.ok) return '';
-    const html = await res.text();
-    return html.match(/"visitorData":"([^"]+)"/)?.[1] || '';
+    if (embRes.ok) {
+      const embHtml = await embRes.text();
+      apiKey = embHtml.match(/"INNERTUBE_API_KEY":"([^"]+)"/)?.[1] || '';
+      visitorData =
+        embHtml.match(/"VISITOR_DATA":"([^"]+)"/)?.[1] ||
+        embHtml.match(/"visitorData":"([^"]+)"/)?.[1] ||
+        '';
+    }
   } catch {
-    return '';
+    // Ignore embed fetch error and try watch page
   }
+
+  if (!visitorData) {
+    try {
+      const res = await fetch(`https://www.youtube.com/watch?v=${videoId}`, {
+        headers: { 'User-Agent': BROWSER_UA, 'Accept-Language': 'en-US,en;q=0.9' },
+        signal: AbortSignal.timeout(4000),
+      });
+      if (res.ok) {
+        const html = await res.text();
+        visitorData = html.match(/"visitorData":"([^"]+)"/)?.[1] || '';
+        if (!apiKey) apiKey = html.match(/"INNERTUBE_API_KEY":"([^"]+)"/)?.[1] || '';
+      }
+    } catch {
+      // Ignore watch fetch error
+    }
+  }
+  return { apiKey, visitorData };
 }
 
-async function fetchInnertubePlayer(videoId, clientConfig, userAgent, visitorData = '') {
+async function fetchInnertubePlayer(videoId, clientConfig, userAgent, { visitorData = '', apiKey = '' } = {}) {
   const headers = {
     'Content-Type': 'application/json',
     'User-Agent': userAgent,
   };
   if (visitorData) headers['X-Goog-Visitor-Id'] = visitorData;
-  const res = await fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
+  const endpoint = `https://www.youtube.com/youtubei/v1/player?prettyPrint=false${apiKey ? `&key=${encodeURIComponent(apiKey)}` : ''}`;
+  const res = await fetch(endpoint, {
     method: 'POST',
     headers,
     body: JSON.stringify({
@@ -117,9 +143,22 @@ async function extractYouTube(rawUrl) {
     throw new Error('Could not extract a valid YouTube video ID from this URL.');
   }
 
-  const visitorData = await fetchYouTubeVisitorData(videoId);
+  const { apiKey, visitorData } = await fetchYouTubeEmbedContext(videoId);
 
-  const [vrData, androidData] = await Promise.all([
+  const [iosData, vrData, androidData] = await Promise.all([
+    fetchInnertubePlayer(
+      videoId,
+      {
+        clientName: 'IOS',
+        clientVersion: '20.10.4',
+        deviceMake: 'Apple',
+        deviceModel: 'iPhone16,2',
+        osName: 'iPhone',
+        osVersion: '18.3.2.22D82',
+      },
+      IOS_UA,
+      { visitorData, apiKey }
+    ).catch(() => null),
     fetchInnertubePlayer(
       videoId,
       {
@@ -132,7 +171,7 @@ async function extractYouTube(rawUrl) {
         osVersion: '12L',
       },
       VR_UA,
-      visitorData
+      { visitorData }
     ).catch(() => null),
     fetchInnertubePlayer(
       videoId,
@@ -144,16 +183,22 @@ async function extractYouTube(rawUrl) {
         osVersion: '11',
       },
       ANDROID_UA,
-      visitorData
+      { visitorData }
     ).catch(() => null),
   ]);
 
-  const primary =
-    vrData?.playabilityStatus?.status === 'OK'
+  const hasStreams = (d) =>
+    d?.playabilityStatus?.status === 'OK' &&
+    Boolean(d?.streamingData?.adaptiveFormats?.length || d?.streamingData?.formats?.length);
+
+  const primary = hasStreams(iosData)
+    ? iosData
+    : hasStreams(vrData)
       ? vrData
-      : androidData?.playabilityStatus?.status === 'OK'
+      : hasStreams(androidData)
         ? androidData
-        : vrData || androidData;
+        : iosData || vrData || androidData;
+  const primaryUa = primary === iosData ? IOS_UA : primary === androidData ? ANDROID_UA : VR_UA;
 
   const details = primary?.videoDetails || {};
   let title = details.title || '';
@@ -178,16 +223,19 @@ async function extractYouTube(rawUrl) {
 
   const thumbnail = `https://i.ytimg.com/vi/${videoId}/maxresdefault.jpg`;
 
-  // Progressive muxed stream (has both audio + video) from ANDROID client
+  // Progressive muxed stream (has both audio + video) from ANDROID or VR client
   const androidProg = (androidData?.streamingData?.formats || []).find((f) => f.url);
   const vrProg = (vrData?.streamingData?.formats || []).find((f) => f.url);
   const adaptiveFormats = primary?.streamingData?.adaptiveFormats || [];
 
-  // Map video formats per height, preferring H.264 mp4 for broad compatibility
+  // Map video formats per short-side height (handles both 16:9 landscape and 9:16 portrait Shorts)
   const byHeight = new Map();
   for (const f of adaptiveFormats) {
-    if (!f.url || !f.mimeType?.startsWith('video/') || !f.height) continue;
-    const h = Number(f.height);
+    if (!f.url || !f.mimeType?.startsWith('video/')) continue;
+    const qLabelMatch = String(f.qualityLabel || '').match(/^(\d{3,4})p/);
+    const shortSide =
+      f.width && f.height ? Math.min(Number(f.width), Number(f.height)) : Number(f.height || 0);
+    const h = qLabelMatch ? Number(qLabelMatch[1]) : shortSide;
     if (![2160, 1440, 1080, 720, 480, 360].includes(h)) continue;
     const isMp4 = f.mimeType.startsWith('video/mp4');
     const isAvc = f.mimeType.includes('avc1');
@@ -201,7 +249,7 @@ async function extractYouTube(rawUrl) {
         ext: isMp4 ? 'mp4' : 'webm',
         filesize: f.contentLength ? Number(f.contentLength) : null,
         url: f.url,
-        ua: primary === androidData ? ANDROID_UA : VR_UA,
+        ua: primaryUa,
         muxed: false,
         default: false,
         _score: score,
@@ -227,7 +275,7 @@ async function extractYouTube(rawUrl) {
     byHeight.set(360, {
       format_id: String(vrProg.itag || 18),
       quality: '360p',
-      label: '360p',
+      label: '360p (MP4 + Audio)',
       ext: 'mp4',
       filesize: vrProg.contentLength ? Number(vrProg.contentLength) : null,
       url: vrProg.url,
@@ -252,13 +300,20 @@ async function extractYouTube(rawUrl) {
     (exact1080 || under1080 || videoFormats[0]).default = true;
   }
 
-  // Audio formats: prefer ANDROID adaptive streams (support un-ranged 200 GET), fallback to primary
+  // Audio formats: prefer ANDROID or IOS adaptive streams, fallback to primary
   const androidAdaptive =
     androidData?.playabilityStatus?.status === 'OK' ? androidData?.streamingData?.adaptiveFormats || [] : [];
-  const audioPool = androidAdaptive.some((f) => f.url && f.mimeType?.startsWith('audio/'))
-    ? androidAdaptive
-    : adaptiveFormats;
-  const audioUa = audioPool === androidAdaptive ? ANDROID_UA : primary === androidData ? ANDROID_UA : VR_UA;
+  const iosAdaptive =
+    iosData?.playabilityStatus?.status === 'OK' ? iosData?.streamingData?.adaptiveFormats || [] : [];
+  let audioPool = adaptiveFormats;
+  let audioUa = primaryUa;
+  if (androidAdaptive.some((f) => f.url && f.mimeType?.startsWith('audio/'))) {
+    audioPool = androidAdaptive;
+    audioUa = ANDROID_UA;
+  } else if (iosAdaptive.some((f) => f.url && f.mimeType?.startsWith('audio/'))) {
+    audioPool = iosAdaptive;
+    audioUa = IOS_UA;
+  }
 
   const audioFormats = [];
   const audioMp4High = audioPool
@@ -269,12 +324,13 @@ async function extractYouTube(rawUrl) {
     .sort((a, b) => (b.averageBitrate || 0) - (a.averageBitrate || 0))[0];
 
   if (audioMp4High) {
+    const kbps = Math.round((audioMp4High.averageBitrate || 128000) / 1000);
     audioFormats.push({
       format_id: String(audioMp4High.itag || 140),
       quality: 'Audio M4A',
-      label: 'Audio M4A (128k)',
+      label: `Audio M4A (${kbps}k)`,
       ext: 'm4a',
-      bitrate: `${Math.round((audioMp4High.averageBitrate || 128000) / 1000)}k`,
+      bitrate: `${kbps}k`,
       filesize: audioMp4High.contentLength ? Number(audioMp4High.contentLength) : null,
       url: audioMp4High.url,
       ua: audioUa,
@@ -363,7 +419,9 @@ async function fetchYouTubeCliptoFallback(rawUrl, videoId) {
   for (const m of data.medias) {
     if (m.type !== 'video' || !m.url) continue;
     const qMatch = String(m.quality || '').match(/(\d{3,4})p/);
-    const h = qMatch ? Number(qMatch[1]) : m.height ? Number(m.height) : null;
+    const shortSide =
+      m.width && m.height ? Math.min(Number(m.width), Number(m.height)) : m.height ? Number(m.height) : null;
+    const h = qMatch ? Number(qMatch[1]) : shortSide;
     if (!h || ![2160, 1440, 1080, 720, 480, 360].includes(h)) continue;
     const isMuxed = Boolean(m.is_audio);
     const isMp4 = String(m.quality || '').toLowerCase().includes('mp4') || isMuxed;
@@ -431,7 +489,22 @@ async function fetchYouTubeCliptoFallback(rawUrl, videoId) {
 
   if (videoFormats.length === 0 && audioFormats.length === 0) return null;
 
-  const previewFmtId = videoFormats.find((v) => v.muxed)?.format_id || videoFormats[0]?.format_id;
+  const probeUrl = videoFormats[0]?.url || audioFormats[0]?.url;
+  if (probeUrl) {
+    const probeRes = await safeFetch(probeUrl, {
+      headers: { 'User-Agent': BROWSER_UA, Range: 'bytes=0-0' },
+      signal: AbortSignal.timeout(4000),
+    }).catch(() => null);
+    if (!probeRes || (probeRes.status !== 200 && probeRes.status !== 206)) {
+      return null;
+    }
+  }
+
+  const previewFmtId =
+    videoFormats.find((v) => v.muxed)?.format_id ||
+    videoFormats.find((v) => v.ext === 'mp4' && parseInt(v.quality, 10) <= 720)?.format_id ||
+    videoFormats.find((v) => v.ext === 'mp4')?.format_id ||
+    videoFormats[0]?.format_id;
   const previewUrl = previewFmtId
     ? `/api/download?url=${encodeURIComponent(rawUrl)}&media_type=video&format_id=${encodeURIComponent(previewFmtId)}&inline=1`
     : null;
@@ -457,10 +530,15 @@ async function fetchYouTubeCliptoFallback(rawUrl, videoId) {
     const cliptoResult = await fetchYouTubeCliptoFallback(rawUrl, videoId);
     if (cliptoResult) return cliptoResult;
 
-    const reason =
+    const rawReason =
       primary?.playabilityStatus?.reason ||
       (playStatus ? `YouTube status: ${playStatus}` : 'YouTube stream extraction blocked by upstream.');
-    throw new Error(reason);
+    if (/sign in|not a bot|login_required/i.test(rawReason) || playStatus === 'LOGIN_REQUIRED') {
+      throw new Error(
+        'YouTube blocked cloud extraction for this video (bot protection). Try another video or run the local server (run_app.py).'
+      );
+    }
+    throw new Error(rawReason);
   }
 
   if (subtitles.length === 0) {
@@ -469,7 +547,12 @@ async function fetchYouTubeCliptoFallback(rawUrl, videoId) {
   }
 
   // Use same-origin proxy for YouTube preview so googlevideo IP lock works from any phone
-  const previewFmtId = androidProg?.itag || videoFormats.find((v) => v.muxed)?.format_id || videoFormats[0]?.format_id;
+  const previewFmtId =
+    androidProg?.itag ||
+    videoFormats.find((v) => v.muxed)?.format_id ||
+    videoFormats.find((v) => v.ext === 'mp4' && parseInt(v.quality, 10) <= 720)?.format_id ||
+    videoFormats.find((v) => v.ext === 'mp4')?.format_id ||
+    videoFormats[0]?.format_id;
   const previewUrl = previewFmtId
     ? `/api/download?url=${encodeURIComponent(rawUrl)}&media_type=video&format_id=${encodeURIComponent(previewFmtId)}&inline=1`
     : null;
@@ -1465,7 +1548,7 @@ async function handleDownload(req, res, searchParams) {
     const subUrl = new URL(track.url);
     subUrl.searchParams.set('fmt', fmt);
 
-    const subRes = await fetch(subUrl, { headers: { 'User-Agent': BROWSER_UA }, signal: AbortSignal.timeout(10000) });
+    const subRes = await safeFetch(subUrl.toString(), { headers: { 'User-Agent': BROWSER_UA }, signal: AbortSignal.timeout(10000) });
     if (!subRes.ok) {
       return res.status(502).json({ detail: `Failed to fetch subtitles (HTTP ${subRes.status}).` });
     }
@@ -1490,9 +1573,9 @@ async function handleDownload(req, res, searchParams) {
       return res.status(404).json({ detail: 'No downloadable image or thumbnail found.' });
     }
 
-    let imgRes = await fetch(imgUrl, { headers: { 'User-Agent': BROWSER_UA }, signal: AbortSignal.timeout(12000) });
+    let imgRes = await safeFetch(imgUrl, { headers: { 'User-Agent': BROWSER_UA }, signal: AbortSignal.timeout(12000) });
     if (!imgRes.ok && info._internal?.fallbackThumbnail && imgUrl !== info._internal.fallbackThumbnail) {
-      imgRes = await fetch(info._internal.fallbackThumbnail, {
+      imgRes = await safeFetch(info._internal.fallbackThumbnail, {
         headers: { 'User-Agent': BROWSER_UA },
         signal: AbortSignal.timeout(12000),
       });
@@ -1530,12 +1613,25 @@ async function handleDownload(req, res, searchParams) {
     const headers = { 'User-Agent': target.ua || BROWSER_UA };
     if (req.headers.range) headers.Range = req.headers.range;
 
-    let up = await fetch(target.url, { headers, signal: AbortSignal.timeout(25000) });
+    const acAud = new AbortController();
+    const audTimer = setTimeout(() => acAud.abort(), 15000);
+    let up;
+    try {
+      up = await safeFetch(target.url, { headers, signal: acAud.signal });
+    } finally {
+      clearTimeout(audTimer);
+    }
     if (up.status === 403 && !req.headers.range && target.filesize) {
-      up = await fetch(target.url, {
-        headers: { ...headers, Range: `bytes=0-${Number(target.filesize) - 1}` },
-        signal: AbortSignal.timeout(25000),
-      });
+      const acAudFb = new AbortController();
+      const audFbTimer = setTimeout(() => acAudFb.abort(), 15000);
+      try {
+        up = await safeFetch(target.url, {
+          headers: { ...headers, Range: `bytes=0-${Number(target.filesize) - 1}` },
+          signal: acAudFb.signal,
+        });
+      } finally {
+        clearTimeout(audFbTimer);
+      }
     }
     if (!up.ok && up.status !== 206) {
       return res.status(502).json({ detail: `Upstream audio returned HTTP ${up.status}.` });
@@ -1559,7 +1655,7 @@ async function handleDownload(req, res, searchParams) {
     const photoList = info.photos?.length ? info.photos : info.items || [];
     const autoImgUrl = photoList[itemIndex]?.url || info.thumbnail || '';
     if (autoImgUrl) {
-      const imgRes = await fetch(autoImgUrl, { headers: { 'User-Agent': BROWSER_UA }, signal: AbortSignal.timeout(12000) });
+      const imgRes = await safeFetch(autoImgUrl, { headers: { 'User-Agent': BROWSER_UA }, signal: AbortSignal.timeout(12000) });
       if (imgRes.ok) {
         const ct = (imgRes.headers.get('content-type') || 'image/jpeg').split(';')[0].trim().toLowerCase();
         const ext = ct === 'image/png' ? 'png' : ct === 'image/gif' ? 'gif' : ct === 'image/webp' ? 'webp' : 'jpg';

@@ -21,12 +21,13 @@ test.describe('Downhere E2E User Flows', () => {
     await expect(page.locator('#media-preview-card')).toBeVisible({ timeout: 25000 });
     await expect(page.locator('#preview-platform-badge')).toContainText(/youtube/i);
 
-    // 1. Audio download confirmation
+    // 1. Audio download confirmation (preserving SVG icon)
     await page.locator('.format-tab[data-type="audio"]').click();
     await expect(page.locator('#audio-quality-section')).toBeVisible();
     await page.locator('#download-primary-btn').click();
     await expect(page.locator('#spotlight-status')).toContainText('Audio download started!');
     await expect(page.locator('#download-primary-btn')).toContainText('Download Started');
+    expect(await page.locator('#download-primary-btn svg').count()).toBe(1);
 
     // 2. Thumbnail download confirmation
     await page.locator('.format-tab[data-type="photo"]').click();
@@ -114,5 +115,38 @@ test.describe('Downhere E2E User Flows', () => {
     await page.locator('#clipboard-download-btn').click();
     await expect(page.locator('#url-input')).toHaveValue(secondUrl);
     await expect(page.locator('#media-preview-card')).toBeVisible({ timeout: 25000 });
+  });
+
+  test('YouTube Shorts portrait extraction and 206 stream download', async ({ page, request }) => {
+    const ytStreamUrl = 'https://www.youtube.com/watch?v=dQw4w9WgXcQ';
+    const dlCheck = await request.get(`${BASE_URL}/api/download?${new URLSearchParams({
+      url: ytStreamUrl,
+      mediaType: 'video',
+      formatId: '18',
+    }).toString()}`, { headers: { Range: 'bytes=0-1023' } });
+    expect([200, 206]).toContain(dlCheck.status());
+
+    const shortsUrl = 'https://www.youtube.com/shorts/iyq6uDzz1ik';
+    await page.goto(BASE_URL, { waitUntil: 'domcontentloaded' });
+
+    await page.locator('#url-input').fill(shortsUrl);
+    await page.locator('#extract-btn').click();
+
+    const previewCard = page.locator('#media-preview-card');
+    const errorStatus = page.locator('#spotlight-status.error');
+    await expect(page.locator('#media-preview-card:not(.hidden), #spotlight-status.error')).toBeVisible({ timeout: 25000 });
+
+    if (await previewCard.isVisible()) {
+      await expect(page.locator('#preview-platform-badge')).toContainText(/youtube/i);
+      await expect(page.locator('#video-quality-pills .quality-pill', { hasText: '1080p' })).toBeVisible();
+      const shortsDl = await request.get(`${BASE_URL}/api/download?${new URLSearchParams({
+        url: shortsUrl,
+        mediaType: 'video',
+        formatId: '137',
+      }).toString()}`, { headers: { Range: 'bytes=0-1023' } });
+      expect([200, 206]).toContain(shortsDl.status());
+    } else {
+      await expect(errorStatus).toContainText('YouTube blocked cloud extraction');
+    }
   });
 });

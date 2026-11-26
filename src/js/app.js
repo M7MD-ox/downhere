@@ -10,7 +10,7 @@ import { dragDrop } from './dragdrop.js';
 import { healthMonitor } from './health.js';
 import { clipboardDetector, initClipboardDetector } from './clipboard.js';
 import { shareTargetHandler, applyShareTarget } from './share-target.js';
-import { muxVideoAndAudio, preloadFFmpeg } from './muxer.js';
+import { muxVideoAndAudio, trimMediaInBrowser, preloadFFmpeg } from './muxer.js';
 
 export class DownMeApp {
   constructor() {
@@ -598,9 +598,15 @@ export class DownMeApp {
     if (!this.downloadAlbumZipBtn) return;
     const count = this.selectedPhotoIndices.size;
     this.downloadAlbumZipBtn.disabled = count === 0;
-    this.downloadAlbumZipBtn.textContent = count === 1
+    const text = count === 1
       ? 'Download Selected Photo (1)'
       : `Download Selected as ZIP (${count} Photos)`;
+    const span = this.downloadAlbumZipBtn.querySelector('span');
+    if (span) {
+      span.textContent = text;
+    } else {
+      this.downloadAlbumZipBtn.textContent = text;
+    }
   }
 
   async _downloadSelectedAlbumZip() {
@@ -679,21 +685,30 @@ export class DownMeApp {
     const selectedVideoFmt = mediaType === 'video'
       ? (this.currentData.formats?.video || []).find(v => v.formatId === formatId)
       : null;
-    const bestAudioFmt = (this.currentData.formats?.audio || []).find(a => a.ext === 'm4a')
-      || this.currentData.formats?.audio?.[0];
+    const selectedAudioFmt = mediaType === 'audio'
+      ? (this.currentData.formats?.audio || []).find(a => a.formatId === formatId)
+      : null;
+    const audioList = this.currentData.formats?.audio || [];
+    const matchedAudioFmt = selectedVideoFmt?.ext === 'webm'
+      ? (audioList.find(a => a.ext === 'webm') || audioList[0])
+      : (audioList.find(a => a.ext === 'm4a') || audioList[0]);
 
-    if (mediaType === 'video' && selectedVideoFmt?.muxed === false && bestAudioFmt) {
+    if (mediaType === 'video' && selectedVideoFmt?.muxed === false && matchedAudioFmt) {
       const videoUrl = api.buildDownloadUrl({ url: originalUrl, formatId, mediaType: 'video' });
-      const audioUrl = api.buildDownloadUrl({ url: originalUrl, formatId: bestAudioFmt.formatId, mediaType: 'audio' });
+      const audioUrl = api.buildDownloadUrl({ url: originalUrl, formatId: matchedAudioFmt.formatId, mediaType: 'audio' });
       if (this.downloadPrimaryBtn) this.downloadPrimaryBtn.disabled = true;
       this._setStatus('Preparing HD video + audio merge...', 'loading');
+      this._setProgress(5);
       muxVideoAndAudio({
         videoUrl,
         audioUrl,
+        videoExt: selectedVideoFmt.ext || 'mp4',
+        audioExt: matchedAudioFmt.ext || 'm4a',
         title: this.currentData.title || 'downhere_video',
         trimStart: trimInfo.trimStart,
         trimEnd: trimInfo.trimEnd,
         onProgress: (msg) => this._setStatus(msg, 'loading'),
+        onPercent: (pct) => this._setProgress(pct),
       })
         .then(() => {
           this._showDownloadStartedFeedback('HD Video + Audio download started!');
@@ -714,6 +729,56 @@ export class DownMeApp {
         })
         .finally(() => {
           if (this.downloadPrimaryBtn) this.downloadPrimaryBtn.disabled = false;
+          setTimeout(() => this._setProgress(0), 1500);
+        });
+      return;
+    }
+
+    if (trimInfo.isTrimmed && (mediaType === 'video' || mediaType === 'audio')) {
+      const ext = mediaType === 'audio'
+        ? (selectedAudioFmt?.ext || 'm4a')
+        : (selectedVideoFmt?.ext || 'mp4');
+      const mimeType = ext === 'webm'
+        ? (mediaType === 'audio' ? 'audio/webm' : 'video/webm')
+        : ext === 'mp3'
+          ? 'audio/mpeg'
+          : ext === 'm4a'
+            ? 'audio/mp4'
+            : 'video/mp4';
+      const mediaUrl = api.buildDownloadUrl({ url: originalUrl, formatId, mediaType });
+      if (this.downloadPrimaryBtn) this.downloadPrimaryBtn.disabled = true;
+      this._setStatus('Preparing trimmed clip...', 'loading');
+      this._setProgress(5);
+      trimMediaInBrowser({
+        mediaUrl,
+        ext,
+        mimeType,
+        title: this.currentData.title || 'downhere_clip',
+        trimStart: trimInfo.trimStart,
+        trimEnd: trimInfo.trimEnd,
+        onProgress: (msg) => this._setStatus(msg, 'loading'),
+        onPercent: (pct) => this._setProgress(pct),
+      })
+        .then(() => {
+          this._showDownloadStartedFeedback('Trimmed clip download started!');
+        })
+        .catch(() => {
+          api.triggerDownload({
+            url: originalUrl,
+            formatId,
+            mediaType,
+            trimStart: trimInfo.trimStart,
+            trimEnd: trimInfo.trimEnd,
+            embedCover,
+            subtitleLang,
+            subtitleExt,
+            itemIndex,
+          });
+          this._showDownloadStartedFeedback(mediaType === 'audio' ? 'Audio download started!' : 'Video download started!');
+        })
+        .finally(() => {
+          if (this.downloadPrimaryBtn) this.downloadPrimaryBtn.disabled = false;
+          setTimeout(() => this._setProgress(0), 1500);
         });
       return;
     }
@@ -739,14 +804,31 @@ export class DownMeApp {
     this._showDownloadStartedFeedback(typeLabels[mediaType] || 'Download started!');
   }
 
+  _setProgress(pct = 0) {
+    if (this.progressBar) {
+      const clamped = Math.max(0, Math.min(100, Number(pct) || 0));
+      this.progressBar.style.width = `${clamped}%`;
+    }
+  }
+
   _showDownloadStartedFeedback(message = 'Download started!') {
     this._setStatus(message, 'success');
     if (this.downloadPrimaryBtn) {
-      this.downloadPrimaryBtn.textContent = 'Download Started ✓';
+      const span = this.downloadPrimaryBtn.querySelector('span');
+      if (span) {
+        span.textContent = 'Download Started ✓';
+      } else {
+        this.downloadPrimaryBtn.textContent = 'Download Started ✓';
+      }
       clearTimeout(this._downloadBtnResetTimer);
       this._downloadBtnResetTimer = setTimeout(() => {
         if (this.downloadPrimaryBtn) {
-          this.downloadPrimaryBtn.textContent = 'Download';
+          const s = this.downloadPrimaryBtn.querySelector('span');
+          if (s) {
+            s.textContent = 'Download';
+          } else {
+            this.downloadPrimaryBtn.textContent = 'Download';
+          }
         }
       }, 2500);
     }
@@ -803,6 +885,7 @@ export class DownMeApp {
     }
     if (this.previewCard) this.previewCard.classList.add('hidden');
     if (this.albumSection) this.albumSection.classList.add('hidden');
+    this._setProgress(0);
     if (clearStatus) {
       this._setStatus('', '');
     }
