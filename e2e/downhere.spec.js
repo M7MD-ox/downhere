@@ -149,4 +149,29 @@ test.describe('Downhere E2E User Flows', () => {
       await expect(errorStatus).toContainText('YouTube blocked cloud extraction');
     }
   });
+
+  test('Instagram and Facebook profile picture extraction and download', async ({ request }) => {
+    for (const profileUrl of ['https://www.instagram.com/instagram/', 'https://www.facebook.com/zuck']) {
+      const extRes = await request.post(`${BASE_URL}/api/extract`, {
+        data: { url: profileUrl },
+      });
+      expect(extRes.status()).toBe(200);
+      const data = await extRes.json();
+      expect(data.status).toBe('success');
+      expect(data.type).toBe('photo');
+      expect(Array.isArray(data.photos)).toBe(true);
+      expect(data.photos.length).toBeGreaterThan(0);
+      expect(data.photos[0].url).toMatch(/^https?:\/\//);
+
+      const dlRes = await request.get(`${BASE_URL}/api/download?${new URLSearchParams({
+        url: profileUrl,
+        mediaType: 'photo',
+        photoIndex: '0',
+      }).toString()}`);
+      expect(dlRes.status()).toBe(200);
+      expect(dlRes.headers()['content-type']).toMatch(/^image\//);
+      const body = await dlRes.body();
+      expect(body.length).toBeGreaterThan(500);
+    }
+  });
 });

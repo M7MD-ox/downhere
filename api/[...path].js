@@ -1060,9 +1060,22 @@ async function extractFacebook(rawUrl) {
   const hdUrl = unescapeJsonString(hdRaw);
   const sdUrl = unescapeJsonString(sdRaw);
   const ogVid = extractMetaTag(botHtml, 'og:video:secure_url') || extractMetaTag(botHtml, 'og:video');
-  const ogImg = extractMetaTag(botHtml, 'og:image') || extractMetaTag(navHtml, 'og:image');
+  const navOgImg = extractMetaTag(navHtml, 'og:image');
+  const botOgImg = extractMetaTag(botHtml, 'og:image');
+  const profilePicRaw =
+    navHtml.match(/"profilePicLarge":\{"uri":"([^"]+)"\}/)?.[1] ||
+    navHtml.match(/"profile_picture":\{"uri":"([^"]+)"\}/)?.[1];
+  const profilePicUrl = unescapeJsonString(profilePicRaw);
+  const isGenericFbImg = (u) => !u || /lookaside\.fbsbx\.com|static\.xx\.fbcdn\.net\/rsrc/i.test(u);
+  const ogImg = !isGenericFbImg(navOgImg)
+    ? navOgImg
+    : !isGenericFbImg(botOgImg)
+      ? botOgImg
+      : profilePicUrl || navOgImg || botOgImg;
+
+  const isFbPostOrVideo = /(?:facebook\.com\/(?:watch|reel|videos|story|permalink|photo|share\/[vr]|.*\/(?:posts|videos|reel))|fb\.watch\/)/i.test(rawUrl);
   const rawTitle = extractMetaTag(botHtml, 'og:title') || extractMetaTag(navHtml, 'og:title');
-  const title = rawTitle && rawTitle !== 'Facebook' ? rawTitle : 'Facebook Video';
+  const title = rawTitle && rawTitle !== 'Facebook' ? rawTitle : isFbPostOrVideo ? 'Facebook Video' : 'Facebook Profile';
 
   const videoFormats = [];
   if (hdUrl) {
@@ -1117,8 +1130,10 @@ async function extractFacebook(rawUrl) {
   }
 
   if (ogImg) {
-    const cliptoFb = await fetchCliptoSocialFallback(rawUrl, 'facebook');
-    if (cliptoFb) return cliptoFb;
+    if (isFbPostOrVideo) {
+      const cliptoFb = await fetchCliptoSocialFallback(rawUrl, 'facebook');
+      if (cliptoFb) return cliptoFb;
+    }
 
     return {
       status: 'success',
@@ -1130,14 +1145,16 @@ async function extractFacebook(rawUrl) {
       duration: null,
       previewUrl: null,
       formats: { video: [], audio: [] },
-      photos: [{ index: 0, url: ogImg, ext: 'jpg', label: 'Original Image' }],
+      photos: [{ index: 0, url: ogImg, ext: 'jpg', label: isFbPostOrVideo ? 'Original Image' : 'Profile Picture' }],
       subtitles: [],
       capabilities: { canTrim: false, canSelectQuality: false, hasSubtitles: false },
     };
   }
 
-  const cliptoFb = await fetchCliptoSocialFallback(rawUrl, 'facebook');
-  if (cliptoFb) return cliptoFb;
+  if (isFbPostOrVideo) {
+    const cliptoFb = await fetchCliptoSocialFallback(rawUrl, 'facebook');
+    if (cliptoFb) return cliptoFb;
+  }
 
   throw new Error('Facebook blocked unauthenticated cloud extraction for this link.');
 }
@@ -1324,12 +1341,112 @@ async function extractTwitter(rawUrl) {
   throw new Error('Could not find downloadable video or image in this X / Twitter post.');
 }
 
+const IG_RESERVED_PATHS = new Set([
+  'reel', 'reels', 'p', 'tv', 'stories', 'explore', 'accounts', 'direct', 'share', 'api', 'about', 'legal', 'developer',
+]);
+
+function matchInstagramProfile(url) {
+  const m = url.match(/instagram\.com\/([A-Za-z0-9._]+)\/?(?:\?.*)?$/i);
+  if (!m) return null;
+  return IG_RESERVED_PATHS.has(m[1].toLowerCase()) ? null : m[1];
+}
+
+async function extractInstagramProfile(username) {
+  const igHeaders = {
+    'User-Agent':
+      'Instagram 275.0.0.27.98 Android (33/13; 420dpi; 1080x2400; samsung; SM-G991B; o1s; exynos2100; en_US; 458229258)',
+    'X-IG-App-ID': '936619743392459',
+    Accept: 'application/json',
+  };
+
+  const [webApiRes, iApiRes, threadsRes, gbotRes, botRes] = await Promise.allSettled([
+    fetch(`https://www.instagram.com/api/v1/users/web_profile_info/?username=${encodeURIComponent(username)}`, {
+      headers: igHeaders,
+      signal: AbortSignal.timeout(8000),
+    }).then((r) => (r.ok ? r.json() : null)),
+    fetch(`https://i.instagram.com/api/v1/users/web_profile_info/?username=${encodeURIComponent(username)}`, {
+      headers: igHeaders,
+      signal: AbortSignal.timeout(8000),
+    }).then((r) => (r.ok ? r.json() : null)),
+    fetch(`https://www.threads.net/@${encodeURIComponent(username)}`, {
+      headers: {
+        'User-Agent': BROWSER_UA,
+        Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        'Accept-Language': 'en-US,en;q=0.9',
+        'Sec-Fetch-Mode': 'navigate',
+        'Sec-Fetch-Site': 'none',
+      },
+      redirect: 'follow',
+      signal: AbortSignal.timeout(8000),
+    }).then((r) => (r.ok ? r.text() : '')),
+    fetch(`https://www.instagram.com/${encodeURIComponent(username)}/`, {
+      headers: { 'User-Agent': 'Googlebot/2.1 (+http://www.google.com/bot.html)' },
+      redirect: 'follow',
+      signal: AbortSignal.timeout(8000),
+    }).then((r) => (r.ok ? r.text() : '')),
+    fetch(`https://www.instagram.com/${encodeURIComponent(username)}/`, {
+      headers: { 'User-Agent': 'facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)' },
+      redirect: 'follow',
+      signal: AbortSignal.timeout(8000),
+    }).then((r) => (r.ok ? r.text() : '')),
+  ]);
+
+  const apiUser =
+    (webApiRes.status === 'fulfilled' && webApiRes.value?.data?.user) ||
+    (iApiRes.status === 'fulfilled' && iApiRes.value?.data?.user) ||
+    null;
+  const threadsHtml = threadsRes.status === 'fulfilled' ? threadsRes.value : '';
+  const gbotHtml = gbotRes.status === 'fulfilled' ? gbotRes.value : '';
+  const botHtml = botRes.status === 'fulfilled' ? botRes.value : '';
+
+  const isValidIgPic = (u) => Boolean(u && !/rsrc\.php|static\.cdninstagram\.com/i.test(u));
+  const hdUrl = apiUser?.profile_pic_url_hd || '';
+  const sdUrl = apiUser?.profile_pic_url || '';
+  const rawThreadsOg = extractMetaTag(threadsHtml, 'og:image') || '';
+  const threadsOgImg = isValidIgPic(rawThreadsOg) ? rawThreadsOg : '';
+  const rawIgOg = extractMetaTag(gbotHtml, 'og:image') || extractMetaTag(botHtml, 'og:image') || '';
+  const igOgImg = isValidIgPic(rawIgOg) ? rawIgOg : '';
+  const bestPic = hdUrl || threadsOgImg || sdUrl || igOgImg;
+
+  if (!bestPic) {
+    throw new Error(`Could not extract profile picture for Instagram user @${username}.`);
+  }
+
+  const fullName = apiUser?.full_name?.trim();
+  const rawTitle =
+    extractMetaTag(botHtml, 'og:title') ||
+    extractMetaTag(gbotHtml, 'og:title') ||
+    extractMetaTag(threadsHtml, 'og:title');
+  const title = fullName
+    ? `${fullName} (@${username})`
+    : rawTitle && rawTitle !== 'Instagram' && rawTitle !== 'Threads'
+      ? rawTitle
+      : `@${username} Profile Picture`;
+
+  const isHd = Boolean(hdUrl || threadsOgImg);
+  return {
+    status: 'success',
+    platform: 'instagram',
+    type: 'photo',
+    title,
+    author: fullName || `@${username}`,
+    thumbnail: bestPic,
+    duration: null,
+    previewUrl: null,
+    formats: { video: [], audio: [] },
+    photos: [{ index: 0, url: bestPic, ext: 'jpg', label: isHd ? 'Profile Picture (HD)' : 'Profile Picture' }],
+    subtitles: [],
+    capabilities: { canTrim: false, canSelectQuality: false, hasSubtitles: false },
+  };
+}
+
 async function extractInstagram(rawUrl) {
   let targetUrl = rawUrl;
   let match = targetUrl.match(/instagram\.com\/(?:[^/]+\/)?(reel|reels|p|tv)\/([A-Za-z0-9_-]+)/i);
+  let profileUsername = !match ? matchInstagramProfile(targetUrl) : null;
 
   // Resolve /share/... or short redirect URLs
-  if (!match) {
+  if (!match && !profileUsername) {
     const redirRes = await fetch(rawUrl, {
       method: 'GET',
       headers: { 'User-Agent': BROWSER_UA },
@@ -1339,11 +1456,16 @@ async function extractInstagram(rawUrl) {
     if (redirRes?.url) {
       targetUrl = redirRes.url;
       match = targetUrl.match(/instagram\.com\/(?:[^/]+\/)?(reel|reels|p|tv)\/([A-Za-z0-9_-]+)/i);
+      if (!match) profileUsername = matchInstagramProfile(targetUrl);
     }
   }
 
+  if (profileUsername) {
+    return extractInstagramProfile(profileUsername);
+  }
+
   if (!match) {
-    throw new Error('Could not find a valid Instagram post or reel ID in this URL.');
+    throw new Error('Could not find a valid Instagram post, reel, or profile in this URL.');
   }
 
   const kind = match[1].toLowerCase() === 'reels' ? 'reel' : match[1].toLowerCase();

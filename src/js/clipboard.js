@@ -15,10 +15,10 @@ import { extractUrlFromText } from './share-target.js';
 // Regexes for supported media platforms
 export const PLATFORM_PATTERNS = {
   youtube: /(?:youtube\.com\/(?:watch|shorts|embed|v|live)|youtu\.be\/)/i,
-  facebook: /(?:facebook\.com\/(?:watch|reel|videos|story|permalink|.*\/posts)|fb\.watch\/)/i,
+  facebook: /(?:facebook\.com\/(?:watch|reel|videos|story|permalink|profile\.php\?id=\d+|[A-Za-z0-9.]{3,})|fb\.watch\/|fb\.com\/[A-Za-z0-9.]{3,})/i,
   tiktok: /(?:tiktok\.com\/.*(?:video|photo)|vm\.tiktok\.com\/|vt\.tiktok\.com\/)/i,
   pinterest: /(?:pinterest\.[a-z.]+\/pin\/|pin\.it\/)/i,
-  instagram: /(?:instagram\.com\/(?:[^/]+\/)?(?:reel|reels|p|tv|share)\/)/i,
+  instagram: /(?:instagram\.com\/(?:(?:[^/]+\/)?(?:reel|reels|p|tv|share)\/|[A-Za-z0-9._]{2,}\/?(?:\?.*)?$))/i,
   twitter: /(?:(?:x|twitter)\.com\/[^/]+\/status(?:es)?\/\d+)/i
 };
 
