@@ -3,7 +3,7 @@ import { test, expect } from '@playwright/test';
 const BASE_URL = process.env.BASE_URL || 'https://downhere.vercel.app';
 
 test.describe('Downhere E2E User Flows', () => {
-  test.setTimeout(60000);
+  test.setTimeout(120000);
 
   test('YouTube extraction, subtitles, and download confirmations (audio, thumbnail, subtitles, video)', async ({ page }) => {
     await page.goto(BASE_URL, { waitUntil: 'domcontentloaded' });
@@ -24,8 +24,10 @@ test.describe('Downhere E2E User Flows', () => {
     // 1. Audio download confirmation (preserving SVG icon)
     await page.locator('.format-tab[data-type="audio"]').click();
     await expect(page.locator('#audio-quality-section')).toBeVisible();
+    await expect(page.locator('#audio-quality-pills')).toContainText('MP3 320 kbps');
+    await page.locator('#audio-quality-pills .quality-pill', { hasText: '(Direct)' }).first().click();
     await page.locator('#download-primary-btn').click();
-    await expect(page.locator('#spotlight-status')).toContainText('Audio download started!');
+    await expect(page.locator('#spotlight-status')).toContainText('Audio download started!', { timeout: 25000 });
     await expect(page.locator('#download-primary-btn')).toContainText('Download Started');
     expect(await page.locator('#download-primary-btn svg').count()).toBe(1);
 
@@ -85,6 +87,11 @@ test.describe('Downhere E2E User Flows', () => {
 
     await expect(page.locator('#media-preview-card')).toBeVisible({ timeout: 25000 });
     await expect(page.locator('#preview-platform-badge')).toContainText(/facebook/i);
+    const audioTab = page.locator('.format-tab[data-type="audio"]');
+    await expect(audioTab).toBeVisible();
+    await audioTab.click();
+    await expect(page.locator('#audio-quality-section')).toBeVisible();
+    await expect(page.locator('#audio-quality-pills')).toContainText('MP3 320 kbps');
   });
 
   test('Clipboard suggestion on focus return, replace with new link, and accept', async ({ context, page }) => {
@@ -150,8 +157,14 @@ test.describe('Downhere E2E User Flows', () => {
     }
   });
 
-  test('Instagram and Facebook profile picture extraction and download', async ({ request }) => {
-    for (const profileUrl of ['https://www.instagram.com/instagram/', 'https://www.facebook.com/zuck']) {
+  test('Instagram and Facebook profile picture extraction and download', async ({ page, request }) => {
+    const profileUrls = [
+      'https://www.instagram.com/cristiano/',
+      'https://www.facebook.com/profile.php?id=4',
+      'https://m.facebook.com/zuck',
+      'https://www.facebook.com/Cristiano',
+    ];
+    for (const profileUrl of profileUrls) {
       const extRes = await request.post(`${BASE_URL}/api/extract`, {
         data: { url: profileUrl },
       });
@@ -173,5 +186,38 @@ test.describe('Downhere E2E User Flows', () => {
       const body = await dlRes.body();
       expect(body.length).toBeGreaterThan(500);
     }
+
+    // Verify UI preview image loads without CORP block
+    await page.goto(BASE_URL, { waitUntil: 'domcontentloaded' });
+    await page.locator('#url-input').fill('https://www.facebook.com/Cristiano');
+    await page.locator('#extract-btn').click();
+    await expect(page.locator('#media-preview-card')).toBeVisible({ timeout: 25000 });
+    const photoImg = page.locator('#preview-photo-img');
+    await expect(photoImg).toBeVisible();
+    await expect(async () => {
+      const natW = await photoImg.evaluate((el) => (el.complete ? el.naturalWidth : 0));
+      expect(natW).toBeGreaterThan(0);
+    }).toPass({ timeout: 15000 });
+  });
+
+  test('Universal video-to-MP3 browser conversion (libmp3lame)', async ({ page }) => {
+    test.setTimeout(180000);
+    await page.goto(BASE_URL, { waitUntil: 'domcontentloaded' });
+
+    await page.locator('#url-input').fill('https://www.instagram.com/reel/CDUMkliABpa/');
+    await page.locator('#extract-btn').click();
+    await expect(page.locator('#media-preview-card')).toBeVisible({ timeout: 25000 });
+    await expect(page.locator('#preview-platform-badge')).toContainText(/instagram/i);
+
+    await page.locator('.format-tab[data-type="audio"]').click();
+    await expect(page.locator('#audio-quality-section')).toBeVisible();
+    await expect(page.locator('#audio-quality-pills .quality-pill.active')).toContainText('MP3 320 kbps');
+
+    const [download] = await Promise.all([
+      page.waitForEvent('download', { timeout: 140000 }),
+      page.locator('#download-primary-btn').click(),
+    ]);
+    expect(download.suggestedFilename()).toMatch(/\.mp3$/i);
+    await expect(page.locator('#spotlight-status')).toContainText('MP3 Audio download started!', { timeout: 15000 });
   });
 });

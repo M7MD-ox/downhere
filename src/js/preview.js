@@ -30,10 +30,23 @@ export class MediaPreviewer {
     this.trimEndLimit = null;
     this.fallbackVideoUrl = null;
     this.fallbackAudioUrl = null;
+    this.photoProxyBuilder = null;
+    this.thumbProxyUrl = null;
 
     this._bindVideoEvents();
     this._bindAudioEvents();
+    this._bindPhotoEvents();
     this._bindCarouselEvents();
+  }
+
+  _bindPhotoEvents() {
+    if (!this.photoImg) return;
+    this.photoImg.addEventListener('error', () => {
+      if (this.photoProxyBuilder && this.photoImg.dataset.usedFallback !== '1') {
+        this.photoImg.dataset.usedFallback = '1';
+        this.photoImg.src = this.photoProxyBuilder(this.currentPhotoIndex);
+      }
+    });
   }
 
   _bindVideoEvents() {
@@ -129,11 +142,13 @@ export class MediaPreviewer {
    * Render the preview card for extracted media metadata.
    * @param {Object} data - Extraction payload
    */
-  renderPreview(data, fallbackVideoUrl = null, fallbackAudioUrl = null) {
+  renderPreview(data, fallbackVideoUrl = null, fallbackAudioUrl = null, photoProxyBuilder = null, thumbProxyUrl = null) {
     this.currentData = data;
     this.resetPreview();
     this.fallbackVideoUrl = fallbackVideoUrl;
     this.fallbackAudioUrl = fallbackAudioUrl;
+    this.photoProxyBuilder = photoProxyBuilder;
+    this.thumbProxyUrl = thumbProxyUrl;
 
     if (!data) {
       if (this.container) this.container.classList.add('hidden');
@@ -205,10 +220,15 @@ export class MediaPreviewer {
     if (this.photoWrapper) this.photoWrapper.classList.add('hidden');
 
     if (this.audioThumb) {
-      this.audioThumb.src = poster || '/icons/icon-192x192.png';
+      const isMetaCdn = this.currentData?.platform === 'instagram' || this.currentData?.platform === 'facebook';
+      this.audioThumb.onerror = () => {
+        this.audioThumb.onerror = null;
+        this.audioThumb.src = this.thumbProxyUrl || '/icons/icon-192x192.png';
+      };
+      this.audioThumb.src = (isMetaCdn && this.thumbProxyUrl) ? this.thumbProxyUrl : (poster || '/icons/icon-192x192.png');
     }
     this.audioEl.dataset.usedFallback = '0';
-    const chosenSrc = src || this.fallbackAudioUrl;
+    const chosenSrc = src || this.fallbackAudioUrl || this.fallbackVideoUrl;
     if (chosenSrc) {
       if (!src) this.audioEl.dataset.usedFallback = '1';
       this.audioEl.src = chosenSrc;
@@ -229,8 +249,8 @@ export class MediaPreviewer {
       this._renderPhotoPreview(items);
     } else if (mode === 'audio') {
       if (this.videoEl) this.videoEl.pause();
-      if (this.currentData.formats?.audio?.length) {
-        this._renderAudioPreview(this.fallbackAudioUrl || previewUrl, this.currentData.thumbnail, this.currentData.duration);
+      if (this.currentData.formats?.audio?.length || this.currentData.formats?.video?.length) {
+        this._renderAudioPreview(this.fallbackAudioUrl || this.fallbackVideoUrl || previewUrl, this.currentData.thumbnail, this.currentData.duration);
       }
     } else if (mode === 'video') {
       if (this.audioEl) this.audioEl.pause();
@@ -256,7 +276,14 @@ export class MediaPreviewer {
     const imgUrl = typeof current === 'string' ? current : (current.url || current.thumbnail);
 
     if (this.photoImg) {
-      this.photoImg.src = imgUrl;
+      const isMetaCdn = this.currentData?.platform === 'instagram' || this.currentData?.platform === 'facebook';
+      if (isMetaCdn && this.photoProxyBuilder) {
+        this.photoImg.dataset.usedFallback = '1';
+        this.photoImg.src = this.photoProxyBuilder(this.currentPhotoIndex);
+      } else {
+        this.photoImg.dataset.usedFallback = '0';
+        this.photoImg.src = imgUrl;
+      }
     }
 
     if (this.carouselCounter) {

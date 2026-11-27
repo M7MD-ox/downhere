@@ -10,7 +10,7 @@ import { dragDrop } from './dragdrop.js';
 import { healthMonitor } from './health.js';
 import { clipboardDetector, initClipboardDetector } from './clipboard.js';
 import { shareTargetHandler, applyShareTarget } from './share-target.js';
-import { muxVideoAndAudio, trimMediaInBrowser, preloadFFmpeg } from './muxer.js';
+import { muxVideoAndAudio, trimMediaInBrowser, extractMp3InBrowser, preloadFFmpeg } from './muxer.js';
 
 export class DownMeApp {
   constructor() {
@@ -198,12 +198,16 @@ export class DownMeApp {
     let platform = 'generic';
     if (/youtube\.com|youtu\.be/i.test(url)) {
       platform = 'youtube';
-    } else if (/facebook\.com|fb\.watch/i.test(url)) {
+    } else if (/facebook\.com|fb\.watch|fb\.com/i.test(url)) {
       platform = 'facebook';
     } else if (/tiktok\.com/i.test(url)) {
       platform = 'tiktok';
     } else if (/pinterest\.com|pin\.it/i.test(url)) {
       platform = 'pinterest';
+    } else if (/instagram\.com|instagr\.am/i.test(url)) {
+      platform = 'instagram';
+    } else if (/(?:^|\.)(?:x|twitter)\.com/i.test(url)) {
+      platform = 'twitter';
     }
 
     this.platformIcon.className = `spotlight-platform-icon platform-${platform}`;
@@ -220,6 +224,10 @@ export class DownMeApp {
         return `<svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><path d="M12.525.02c1.31-.02 2.61-.01 3.91-.02.08 1.53.63 3.09 1.75 4.17 1.12 1.11 2.7 1.62 4.24 1.79v4.03c-1.44-.05-2.89-.35-4.2-.97-.57-.26-1.1-.59-1.62-.93-.01 2.92.01 5.84-.02 8.75-.08 1.4-.54 2.79-1.35 3.94-1.31 1.92-3.58 3.17-5.91 3.21-1.43.08-2.86-.31-4.08-1.03-2.02-1.19-3.44-3.37-3.65-5.71-.02-.5-.03-1-.01-1.49.18-1.9 1.12-3.72 2.58-4.96 1.66-1.44 3.98-2.13 6.15-1.72.02 1.48-.04 2.96-.04 4.44-.99-.32-2.15-.23-3.02.37-.63.41-1.11 1.04-1.36 1.75-.21.51-.24 1.07-.14 1.61.24 1.64 1.82 3.02 3.5 2.87 1.12-.01 2.19-.66 2.77-1.61.19-.33.4-.67.41-1.06.1-1.79.06-3.57.07-5.36.01-4.03-.01-8.05.02-12.07z"/></svg>`;
       case 'pinterest':
         return `<svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><path d="M12 0a12 12 0 0 0-4.37 23.18c-.07-.99-.13-2.52.03-3.61l.9-3.81s-.23-.46-.23-1.14c0-1.07.62-1.87 1.39-1.87.66 0 .97.49.97 1.08 0 .66-.42 1.65-.64 2.56-.18.77.38 1.39 1.14 1.39 1.37 0 2.42-1.45 2.42-3.54 0-1.85-1.33-3.15-3.23-3.15-2.2 0-3.49 1.65-3.49 3.35 0 .66.26 1.38.58 1.77a.3.3 0 0 1 .07.29c-.08.33-.26 1.06-.3 1.2-.05.21-.17.26-.39.16-1.44-.67-2.34-2.77-2.34-4.46 0-3.63 2.64-6.97 7.61-6.97 4 0 7.11 2.85 7.11 6.66 0 3.97-2.5 7.17-5.98 7.17-1.17 0-2.27-.61-2.64-1.33l-.72 2.75c-.26 1.01-.97 2.27-1.44 3.05A12 12 0 1 0 12 0z"/></svg>`;
+      case 'instagram':
+        return `<svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2.163c3.204 0 3.584.012 4.85.07 3.252.148 4.771 1.691 4.919 4.919.058 1.265.069 1.645.069 4.849 0 3.205-.012 3.584-.069 4.849-.149 3.225-1.664 4.771-4.919 4.919-1.266.058-1.644.07-4.85.07-3.204 0-3.584-.012-4.849-.07-3.26-.149-4.771-1.699-4.919-4.92-.058-1.265-.07-1.644-.07-4.849 0-3.204.013-3.583.07-4.849.149-3.227 1.664-4.771 4.919-4.919 1.266-.057 1.645-.069 4.849-.069zm0-2.163c-3.259 0-3.667.014-4.947.072-4.358.2-6.78 2.618-6.98 6.98-.059 1.281-.073 1.689-.073 4.948 0 3.259.014 3.668.072 4.948.2 4.358 2.618 6.78 6.98 6.98 1.281.058 1.689.072 4.948.072 3.259 0 3.668-.014 4.948-.072 4.354-.2 6.782-2.618 6.979-6.98.059-1.28.073-1.689.073-4.948 0-3.259-.014-3.667-.072-4.947-.196-4.354-2.617-6.78-6.979-6.98-1.281-.059-1.69-.073-4.949-.073zm0 5.838c-3.403 0-6.162 2.759-6.162 6.162s2.759 6.163 6.162 6.163 6.162-2.759 6.162-6.163c0-3.403-2.759-6.162-6.162-6.162zm0 10.162c-2.209 0-4-1.79-4-4 0-2.209 1.791-4 4-4s4 1.791 4 4c0 2.21-1.791 4-4 4zm6.406-11.845c-.796 0-1.441.645-1.441 1.44s.645 1.44 1.441 1.44c.795 0 1.439-.645 1.439-1.44s-.644-1.44-1.439-1.44z"/></svg>`;
+      case 'twitter':
+        return `<svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><path d="M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231zm-1.161 17.52h1.833L7.084 4.126H5.117z"/></svg>`;
       default:
         return `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>`;
     }
@@ -368,8 +376,15 @@ export class DownMeApp {
       ? api.buildDownloadUrl({ url: originalUrl, formatId: defaultAudioFmt, mediaType: 'audio' })
       : null;
 
-    // 1. Render in-app preview with fallback stream URLs for trim preview
-    previewer.renderPreview(data, fallbackVideoUrl, fallbackAudioUrl);
+    const photoProxyBuilder = originalUrl
+      ? (idx) => api.buildDownloadUrl({ url: originalUrl, formatId: 'original', mediaType: 'photo', itemIndex: idx, inline: true })
+      : null;
+    const thumbProxyUrl = originalUrl
+      ? api.buildDownloadUrl({ url: originalUrl, formatId: 'thumbnail', mediaType: 'thumbnail', inline: true })
+      : null;
+
+    // 1. Render in-app preview with fallback stream URLs for trim preview & photo CORP proxy
+    previewer.renderPreview(data, fallbackVideoUrl, fallbackAudioUrl, photoProxyBuilder, thumbProxyUrl);
 
     if (data.formats?.video?.some(v => v.muxed === false)) {
       preloadFFmpeg();
@@ -378,6 +393,7 @@ export class DownMeApp {
     // 2. Setup dynamic format tabs based on what this link actually has
     const hasVideo = Boolean(data.formats?.video?.length);
     const hasAudio = Boolean(data.formats?.audio?.length);
+    const canExtractAudio = Boolean(hasAudio || hasVideo);
     const hasPhotos = Boolean(data.items?.length || data.mediaType === 'photo' || data.mediaType === 'album' || data.thumbnail);
     const hasSubtitles = Boolean(data.subtitles?.length);
 
@@ -387,7 +403,7 @@ export class DownMeApp {
         tab.classList.toggle('hidden', !hasVideo);
         tab.textContent = data.platform === 'tiktok' ? 'Video (No Watermark)' : 'Video (MP4)';
       } else if (type === 'audio') {
-        tab.classList.toggle('hidden', !hasAudio);
+        tab.classList.toggle('hidden', !canExtractAudio);
         tab.textContent = 'Audio (MP3)';
       } else if (type === 'photo') {
         tab.classList.toggle('hidden', !hasPhotos);
@@ -433,10 +449,24 @@ export class DownMeApp {
       });
     }
 
-    // Populate Audio Qualities (320kbps MP3 default)
-    if (this.audioQualityPills && data.formats?.audio) {
+    // Populate Audio Qualities (MP3 320kbps default for any audio or video source)
+    if (this.audioQualityPills && canExtractAudio) {
       this.audioQualityPills.innerHTML = '';
-      data.formats.audio.forEach((fmt, idx) => {
+      const audioOptions = [
+        { formatId: 'mp3-320', label: 'MP3 320 kbps (High)' },
+        { formatId: 'mp3-192', label: 'MP3 192 kbps (Standard)' },
+        { formatId: 'mp3-128', label: 'MP3 128 kbps (Compact)' },
+      ];
+      (data.formats?.audio || []).forEach((fmt) => {
+        if (fmt.ext !== 'mp3') {
+          audioOptions.push({
+            formatId: fmt.formatId,
+            label: `${fmt.label || fmt.formatId} (Direct)`,
+          });
+        }
+      });
+
+      audioOptions.forEach((fmt, idx) => {
         const btn = document.createElement('button');
         btn.type = 'button';
         btn.className = 'quality-pill';
@@ -515,7 +545,11 @@ export class DownMeApp {
       this.videoQualitySection.classList.toggle('hidden', type !== 'video' || !this.currentData?.formats?.video?.length);
     }
     if (this.audioQualitySection) {
-      this.audioQualitySection.classList.toggle('hidden', type !== 'audio' || !this.currentData?.formats?.audio?.length);
+      const hasAnyAudioSource = Boolean(this.currentData?.formats?.audio?.length || this.currentData?.formats?.video?.length);
+      this.audioQualitySection.classList.toggle('hidden', type !== 'audio' || !hasAnyAudioSource);
+      if (type === 'audio' && hasAnyAudioSource) {
+        preloadFFmpeg();
+      }
     }
     if (this.subtitlesSection) {
       this.subtitlesSection.classList.toggle('hidden', type !== 'subtitles' || !this.currentData?.subtitles?.length);
@@ -692,6 +726,68 @@ export class DownMeApp {
     const matchedAudioFmt = selectedVideoFmt?.ext === 'webm'
       ? (audioList.find(a => a.ext === 'webm') || audioList[0])
       : (audioList.find(a => a.ext === 'm4a') || audioList[0]);
+
+    if (mediaType === 'audio' && formatId.startsWith('mp3-')) {
+      const nativeMp3 = audioList.find((a) => a.ext === 'mp3');
+      if (nativeMp3 && !trimInfo.isTrimmed) {
+        api.triggerDownload({
+          url: originalUrl,
+          formatId: nativeMp3.formatId,
+          mediaType: 'audio',
+          embedCover,
+        });
+        this._showDownloadStartedFeedback('MP3 Audio download started!');
+        return;
+      }
+
+      const bitrateMap = { 'mp3-320': '320k', 'mp3-192': '192k', 'mp3-128': '128k' };
+      const bitrate = bitrateMap[formatId] || '192k';
+
+      let srcUrl = null;
+      let inputExt = 'mp4';
+      if (audioList.length > 0) {
+        const srcAudio = audioList.find((a) => a.ext === 'm4a') || audioList[0];
+        srcUrl = api.buildDownloadUrl({ url: originalUrl, formatId: srcAudio.formatId, mediaType: 'audio' });
+        inputExt = srcAudio.ext || 'm4a';
+      } else {
+        const videoList = this.currentData.formats?.video || [];
+        const srcVideo =
+          videoList.find((v) => v.formatId === 'sd' || v.formatId === '360p' || v.formatId === '480p') ||
+          videoList[videoList.length - 1] ||
+          videoList[0];
+        if (srcVideo) {
+          srcUrl = api.buildDownloadUrl({ url: originalUrl, formatId: srcVideo.formatId, mediaType: 'video' });
+          inputExt = srcVideo.ext || 'mp4';
+        }
+      }
+
+      if (srcUrl) {
+        if (this.downloadPrimaryBtn) this.downloadPrimaryBtn.disabled = true;
+        this._setStatus(`Converting audio to MP3 (${bitrate})...`, 'loading');
+        this._setProgress(5);
+        extractMp3InBrowser({
+          mediaUrl: srcUrl,
+          inputExt,
+          bitrate,
+          title: this.currentData.title || 'downhere_audio',
+          trimStart: trimInfo.trimStart,
+          trimEnd: trimInfo.trimEnd,
+          onProgress: (msg) => this._setStatus(msg, 'loading'),
+          onPercent: (pct) => this._setProgress(pct),
+        })
+          .then(() => {
+            this._showDownloadStartedFeedback('MP3 Audio download started!');
+          })
+          .catch((err) => {
+            this._setStatus(err?.message || 'MP3 conversion failed.', 'error');
+          })
+          .finally(() => {
+            if (this.downloadPrimaryBtn) this.downloadPrimaryBtn.disabled = false;
+            setTimeout(() => this._setProgress(0), 1500);
+          });
+        return;
+      }
+    }
 
     if (mediaType === 'video' && selectedVideoFmt?.muxed === false && matchedAudioFmt) {
       const videoUrl = api.buildDownloadUrl({ url: originalUrl, formatId, mediaType: 'video' });

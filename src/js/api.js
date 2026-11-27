@@ -97,7 +97,8 @@ export class ApiClient {
     subtitleLang = null,
     subtitleExt = 'srt',
     filename = null,
-    itemIndex = null
+    itemIndex = null,
+    inline = false
   }) {
     const params = new URLSearchParams();
     params.set('url', url);
@@ -115,6 +116,7 @@ export class ApiClient {
       params.set('itemIndex', String(itemIndex));
     }
     if (filename) params.set('filename', filename);
+    if (inline) params.set('inline', '1');
 
     return `${this.baseUrl}/api/download?${params.toString()}`;
   }

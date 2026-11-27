@@ -1026,8 +1026,12 @@ async function fetchCliptoSocialFallback(rawUrl, platform) {
 }
 
 async function extractFacebook(rawUrl) {
+  const normalizedUrl = rawUrl
+    .replace(/^https?:\/\/(?:m|mbasic|mobile|touch)\.facebook\.com\b/i, 'https://www.facebook.com')
+    .replace(/^https?:\/\/(?:www\.)?fb\.com\b/i, 'https://www.facebook.com');
+
   const [navRes, botRes] = await Promise.allSettled([
-    fetch(rawUrl, {
+    fetch(normalizedUrl, {
       method: 'GET',
       headers: {
         'User-Agent': BROWSER_UA,
@@ -1038,8 +1042,8 @@ async function extractFacebook(rawUrl) {
       },
       redirect: 'follow',
       signal: AbortSignal.timeout(10000),
-    }).then((r) => (r.ok ? r.text() : '')),
-    fetch(rawUrl, {
+    }).then(async (r) => ({ html: r.ok ? await r.text() : '', finalUrl: r.url || normalizedUrl })),
+    fetch(normalizedUrl, {
       method: 'GET',
       headers: { 'User-Agent': 'facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)' },
       redirect: 'follow',
@@ -1047,7 +1051,9 @@ async function extractFacebook(rawUrl) {
     }).then((r) => (r.ok ? r.text() : '')),
   ]);
 
-  const navHtml = navRes.status === 'fulfilled' ? navRes.value : '';
+  const navData = navRes.status === 'fulfilled' ? navRes.value : { html: '', finalUrl: normalizedUrl };
+  const navHtml = navData.html || '';
+  const finalUrl = navData.finalUrl || normalizedUrl;
   const botHtml = botRes.status === 'fulfilled' ? botRes.value : '';
 
   const hdRaw =
@@ -1064,7 +1070,9 @@ async function extractFacebook(rawUrl) {
   const botOgImg = extractMetaTag(botHtml, 'og:image');
   const profilePicRaw =
     navHtml.match(/"profilePicLarge":\{"uri":"([^"]+)"\}/)?.[1] ||
-    navHtml.match(/"profile_picture":\{"uri":"([^"]+)"\}/)?.[1];
+    navHtml.match(/"profile_picture":\{"uri":"([^"]+)"\}/)?.[1] ||
+    navHtml.match(/"profilePicMedium":\{"uri":"([^"]+)"\}/)?.[1] ||
+    navHtml.match(/"profilePic160":\{"uri":"([^"]+)"\}/)?.[1];
   const profilePicUrl = unescapeJsonString(profilePicRaw);
   const isGenericFbImg = (u) => !u || /lookaside\.fbsbx\.com|static\.xx\.fbcdn\.net\/rsrc/i.test(u);
   const ogImg = !isGenericFbImg(navOgImg)
@@ -1073,9 +1081,28 @@ async function extractFacebook(rawUrl) {
       ? botOgImg
       : profilePicUrl || navOgImg || botOgImg;
 
-  const isFbPostOrVideo = /(?:facebook\.com\/(?:watch|reel|videos|story|permalink|photo|share\/[vr]|.*\/(?:posts|videos|reel))|fb\.watch\/)/i.test(rawUrl);
+  const fbPostRe = /(?:facebook\.com\/(?:watch|reel|videos|story|permalink|photo|share\/[vr]|.*\/(?:posts|videos|reel))|fb\.watch\/)/i;
+  const isFbPostOrVideo = fbPostRe.test(normalizedUrl) || fbPostRe.test(finalUrl);
   const rawTitle = extractMetaTag(botHtml, 'og:title') || extractMetaTag(navHtml, 'og:title');
   const title = rawTitle && rawTitle !== 'Facebook' ? rawTitle : isFbPostOrVideo ? 'Facebook Video' : 'Facebook Profile';
+
+  // For profile URLs, prioritize the profile picture over random videos embedded on the timeline.
+  if (!isFbPostOrVideo && ogImg) {
+    return {
+      status: 'success',
+      platform: 'facebook',
+      type: 'photo',
+      title,
+      author: 'Facebook',
+      thumbnail: ogImg,
+      duration: null,
+      previewUrl: null,
+      formats: { video: [], audio: [] },
+      photos: [{ index: 0, url: ogImg, ext: 'jpg', label: 'Profile Picture' }],
+      subtitles: [],
+      capabilities: { canTrim: false, canSelectQuality: false, hasSubtitles: false },
+    };
+  }
 
   const videoFormats = [];
   if (hdUrl) {
@@ -1154,6 +1181,44 @@ async function extractFacebook(rawUrl) {
   if (isFbPostOrVideo) {
     const cliptoFb = await fetchCliptoSocialFallback(rawUrl, 'facebook');
     if (cliptoFb) return cliptoFb;
+  } else {
+    const [waRes, dcRes] = await Promise.allSettled([
+      fetch(normalizedUrl, {
+        method: 'GET',
+        headers: { 'User-Agent': 'WhatsApp/2.23.20.0' },
+        redirect: 'follow',
+        signal: AbortSignal.timeout(8000),
+      }).then((r) => (r.ok ? r.text() : '')),
+      fetch(normalizedUrl, {
+        method: 'GET',
+        headers: { 'User-Agent': 'Discordbot/2.0' },
+        redirect: 'follow',
+        signal: AbortSignal.timeout(8000),
+      }).then((r) => (r.ok ? r.text() : '')),
+    ]);
+    const waHtml = waRes.status === 'fulfilled' ? waRes.value : '';
+    const dcHtml = dcRes.status === 'fulfilled' ? dcRes.value : '';
+    const waOg = extractMetaTag(waHtml, 'og:image');
+    const dcOg = extractMetaTag(dcHtml, 'og:image');
+    const fbBotOg = !isGenericFbImg(waOg) ? waOg : !isGenericFbImg(dcOg) ? dcOg : waOg || dcOg;
+    if (fbBotOg) {
+      const botTitle =
+        extractMetaTag(waHtml, 'og:title') || extractMetaTag(dcHtml, 'og:title') || title;
+      return {
+        status: 'success',
+        platform: 'facebook',
+        type: 'photo',
+        title: botTitle && botTitle !== 'Facebook' ? botTitle : 'Facebook Profile',
+        author: 'Facebook',
+        thumbnail: fbBotOg,
+        duration: null,
+        previewUrl: null,
+        formats: { video: [], audio: [] },
+        photos: [{ index: 0, url: fbBotOg, ext: 'jpg', label: 'Profile Picture' }],
+        subtitles: [],
+        capabilities: { canTrim: false, canSelectQuality: false, hasSubtitles: false },
+      };
+    }
   }
 
   throw new Error('Facebook blocked unauthenticated cloud extraction for this link.');
@@ -1346,7 +1411,7 @@ const IG_RESERVED_PATHS = new Set([
 ]);
 
 function matchInstagramProfile(url) {
-  const m = url.match(/instagram\.com\/([A-Za-z0-9._]+)\/?(?:\?.*)?$/i);
+  const m = url.match(/(?:instagram\.com|instagr\.am)\/([A-Za-z0-9._]+)\/?(?:\?.*)?$/i);
   if (!m) return null;
   return IG_RESERVED_PATHS.has(m[1].toLowerCase()) ? null : m[1];
 }
@@ -1406,17 +1471,35 @@ async function extractInstagramProfile(username) {
   const threadsOgImg = isValidIgPic(rawThreadsOg) ? rawThreadsOg : '';
   const rawIgOg = extractMetaTag(gbotHtml, 'og:image') || extractMetaTag(botHtml, 'og:image') || '';
   const igOgImg = isValidIgPic(rawIgOg) ? rawIgOg : '';
-  const bestPic = hdUrl || threadsOgImg || sdUrl || igOgImg;
+  let bestPic = hdUrl || threadsOgImg || sdUrl || igOgImg;
+
+  let mlTitle = '';
+  let mlAuthor = '';
+  if (!bestPic) {
+    const mlRes = await fetch(
+      `https://api.microlink.io/?url=${encodeURIComponent(`https://www.instagram.com/${username}/`)}`,
+      { headers: { 'User-Agent': BROWSER_UA }, signal: AbortSignal.timeout(10000) }
+    )
+      .then((r) => (r.ok ? r.json() : null))
+      .catch(() => null);
+    const mlImg = mlRes?.data?.image?.url || '';
+    if (isValidIgPic(mlImg)) {
+      bestPic = mlImg;
+      mlTitle = mlRes?.data?.title || '';
+      mlAuthor = mlRes?.data?.author || '';
+    }
+  }
 
   if (!bestPic) {
     throw new Error(`Could not extract profile picture for Instagram user @${username}.`);
   }
 
-  const fullName = apiUser?.full_name?.trim();
+  const fullName = apiUser?.full_name?.trim() || mlAuthor?.trim();
   const rawTitle =
     extractMetaTag(botHtml, 'og:title') ||
     extractMetaTag(gbotHtml, 'og:title') ||
-    extractMetaTag(threadsHtml, 'og:title');
+    extractMetaTag(threadsHtml, 'og:title') ||
+    mlTitle;
   const title = fullName
     ? `${fullName} (@${username})`
     : rawTitle && rawTitle !== 'Instagram' && rawTitle !== 'Threads'

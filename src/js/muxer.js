@@ -18,7 +18,7 @@ async function fetchWithCache(url) {
       const cache = await caches.open(FFMPEG_CACHE_NAME);
       const cached = await cache.match(url);
       if (cached) return cached;
-      const res = await fetch(url, { signal: AbortSignal.timeout(15000) });
+      const res = await fetch(url, { signal: AbortSignal.timeout(90000) });
       if (res.ok) {
         await cache.put(url, res.clone());
       }
@@ -27,7 +27,7 @@ async function fetchWithCache(url) {
       // Fall back to direct fetch if Cache API is restricted
     }
   }
-  return fetch(url, { signal: AbortSignal.timeout(15000) });
+  return fetch(url, { signal: AbortSignal.timeout(90000) });
 }
 
 async function toBlobUrl(url, mimeType, transform = null) {
@@ -59,15 +59,17 @@ async function getFFmpeg() {
     const { FFmpeg } = await import(`${FFMPEG_BASE}/index.js`);
     const ffmpeg = new FFmpeg();
 
-    const [classWorkerURL, coreURL, wasmURL] = await Promise.all([
-      toBlobUrl(`${FFMPEG_BASE}/worker.js`, 'text/javascript', (src) =>
-        src
-          .replace(/from\s*["']\.\/const\.js["']/g, `from "${FFMPEG_BASE}/const.js"`)
-          .replace(/from\s*["']\.\/errors\.js["']/g, `from "${FFMPEG_BASE}/errors.js"`)
-      ),
+    const [constURL, errorsURL, coreURL, wasmURL] = await Promise.all([
+      toBlobUrl(`${FFMPEG_BASE}/const.js`, 'text/javascript'),
+      toBlobUrl(`${FFMPEG_BASE}/errors.js`, 'text/javascript'),
       toBlobUrl(`${CORE_BASE}/ffmpeg-core.js`, 'text/javascript'),
       toBlobUrl(`${CORE_BASE}/ffmpeg-core.wasm`, 'application/wasm'),
     ]);
+    const classWorkerURL = await toBlobUrl(`${FFMPEG_BASE}/worker.js`, 'text/javascript', (src) =>
+      src
+        .replace(/from\s*["']\.\/const\.js["']/g, `from "${constURL}"`)
+        .replace(/from\s*["']\.\/errors\.js["']/g, `from "${errorsURL}"`)
+    );
 
     await ffmpeg.load({ classWorkerURL, coreURL, wasmURL });
     ffmpegInstance = ffmpeg;
@@ -91,13 +93,29 @@ export function sanitizeDownloadFilename(title, ext = 'mp4') {
   return `${clean || 'downhere_video'}.${ext}`;
 }
 
-const CHUNK_SIZE = 2 * 1024 * 1024; // 2 MB chunks avoid Vercel 504 & YouTube 1x throttle
+const CHUNK_SIZE = 1024 * 1024; // 1 MB chunks × 4 workers fetch 3–4 MB streams in one wave
+
+async function fetchRangeWithRetry(url, rangeHeader, timeoutMs = 45000) {
+  let lastErr;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const r = await fetch(url, {
+        headers: rangeHeader ? { Range: rangeHeader } : {},
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (!r.ok && r.status !== 206) {
+        throw new Error(`Chunk failed (HTTP ${r.status})`);
+      }
+      return r;
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr;
+}
 
 async function fetchStreamChunked(url, onBytesProgress = null) {
-  const firstRes = await fetch(url, {
-    headers: { Range: `bytes=0-${CHUNK_SIZE - 1}` },
-    signal: AbortSignal.timeout(20000),
-  });
+  const firstRes = await fetchRangeWithRetry(url, `bytes=0-${CHUNK_SIZE - 1}`, 45000);
   if (!firstRes.ok && firstRes.status !== 206) {
     throw new Error(`Stream failed (HTTP ${firstRes.status})`);
   }
@@ -131,13 +149,7 @@ async function fetchStreamChunked(url, onBytesProgress = null) {
     while (cursor < ranges.length) {
       const idx = cursor++;
       const [start, end] = ranges[idx];
-      const r = await fetch(url, {
-        headers: { Range: `bytes=${start}-${end}` },
-        signal: AbortSignal.timeout(20000),
-      });
-      if (!r.ok && r.status !== 206) {
-        throw new Error(`Chunk ${idx} failed (HTTP ${r.status})`);
-      }
+      const r = await fetchRangeWithRetry(url, `bytes=${start}-${end}`, 45000);
       const chunk = new Uint8Array(await r.arrayBuffer());
       out.set(chunk, start);
       loaded += chunk.length;
@@ -145,7 +157,7 @@ async function fetchStreamChunked(url, onBytesProgress = null) {
     }
   }
 
-  await Promise.all(Array.from({ length: Math.min(3, ranges.length) }, () => worker()));
+  await Promise.all(Array.from({ length: Math.min(4, ranges.length) }, () => worker()));
   return out;
 }
 
@@ -295,4 +307,68 @@ export async function trimMediaInBrowser({
 
   onPercent(100);
   triggerBlobDownload(data.buffer, mimeType, sanitizeDownloadFilename(title, cleanExt));
+}
+
+export async function extractMp3InBrowser({
+  mediaUrl,
+  inputExt = 'mp4',
+  bitrate = '192k',
+  title = 'downhere_audio',
+  trimStart = null,
+  trimEnd = null,
+  onProgress = () => {},
+  onPercent = () => {},
+}) {
+  onProgress('Downloading stream for MP3 conversion...');
+  onPercent(5);
+
+  const ffmpegPromise = getFFmpeg();
+  const bytes = await fetchStreamChunked(mediaUrl, (l, t) => {
+    const ratio = l / Math.max(1, t);
+    onPercent(Math.min(68, Math.max(5, Math.round(5 + ratio * 63))));
+  });
+  if (!isFFmpegReady()) {
+    onProgress('Loading MP3 encoder...');
+  }
+  const ffmpeg = await ffmpegPromise;
+
+  onProgress('Converting to MP3...');
+  onPercent(70);
+
+  const cleanExt = ['mp4', 'webm', 'm4a', 'mp3'].includes(inputExt) ? inputExt : 'mp4';
+  const inFile = `in_audio_src.${cleanExt}`;
+  const outFile = 'out_audio.mp3';
+  await ffmpeg.writeFile(inFile, bytes);
+
+  const progressHandler = ({ progress }) => {
+    if (typeof progress === 'number' && progress >= 0 && progress <= 1) {
+      onPercent(Math.min(96, Math.round(70 + progress * 26)));
+    }
+  };
+  ffmpeg.on('progress', progressHandler);
+
+  const args = [];
+  if (trimStart !== null && trimStart !== undefined && trimStart !== '') {
+    args.push('-ss', String(trimStart));
+  }
+  if (trimEnd !== null && trimEnd !== undefined && trimEnd !== '') {
+    args.push('-to', String(trimEnd));
+  }
+  args.push('-i', inFile, '-vn', '-acodec', 'libmp3lame', '-b:a', bitrate, '-ar', '44100', outFile);
+
+  let data;
+  try {
+    await ffmpeg.exec(args);
+    onPercent(97);
+    data = await ffmpeg.readFile(outFile);
+  } finally {
+    ffmpeg.off('progress', progressHandler);
+    await Promise.allSettled([
+      ffmpeg.deleteFile(inFile),
+      ffmpeg.deleteFile(outFile),
+    ]);
+  }
+
+  onPercent(100);
+  triggerBlobDownload(data.buffer, 'audio/mpeg', sanitizeDownloadFilename(title, 'mp3'));
 }
