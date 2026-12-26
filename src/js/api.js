@@ -6,34 +6,42 @@
 
 export class ApiClient {
   constructor(baseUrl = '') {
-    let customUrl = '';
-    if (typeof window !== 'undefined') {
-      try {
-        const params = new URLSearchParams(window.location.search);
-        const paramUrl = params.get('backend_url');
-        if (paramUrl) {
-          customUrl = paramUrl;
-          window.localStorage.setItem('downme_backend_url', paramUrl);
-        } else {
-          customUrl = window.localStorage.getItem('downme_backend_url') || '';
-        }
-      } catch {
-        // Storage access fallback
-      }
+    this.baseUrl = '';
+    if (baseUrl) {
+      this.baseUrl = this._backendOrigin(baseUrl);
+      return;
     }
-    this.baseUrl = (customUrl || baseUrl || '').replace(/\/$/, '');
+    if (typeof window === 'undefined') return;
+    try {
+      const saved = window.localStorage.getItem('downme_backend_origin');
+      if (saved) this.baseUrl = this._backendOrigin(saved);
+      const requested = new URLSearchParams(window.location.search).get('backend_url');
+      if (requested) {
+        const origin = this._backendOrigin(requested);
+        if (origin !== this.baseUrl && window.confirm('Send media links to ' + origin + ' for processing?')) {
+          this.setBaseUrl(origin);
+        }
+      }
+    } catch {
+      // Invalid overrides or unavailable storage leave the default server in use.
+    }
+  }
+
+  _backendOrigin(url) {
+    const parsed = new URL(url);
+    const local = ['localhost', '127.0.0.1', '[::1]'].includes(parsed.hostname);
+    if (parsed.protocol !== 'https:' && !(local && parsed.protocol === 'http:')) {
+      throw new Error('Use an HTTPS backend or a local development server.');
+    }
+    return parsed.origin;
   }
 
   setBaseUrl(url) {
-    this.baseUrl = (url || '').replace(/\/$/, '');
-    if (typeof window !== 'undefined') {
-      try {
-        if (this.baseUrl) {
-          window.localStorage.setItem('downme_backend_url', this.baseUrl);
-        } else {
-          window.localStorage.removeItem('downme_backend_url');
-        }
-      } catch {}
+    this.baseUrl = url ? this._backendOrigin(url) : '';
+    try {
+      window.localStorage.setItem('downme_backend_origin', this.baseUrl);
+    } catch {
+      // The in-memory setting is sufficient for this session.
     }
   }
 
@@ -46,7 +54,7 @@ export class ApiClient {
    * @param {string} url - Target media URL
    * @returns {Promise<Object>} Extraction result
    */
-  async extractMedia(url) {
+  async extractMedia(url, signal) {
     if (!url || typeof url !== 'string') {
       throw new Error('Please provide a valid media URL.');
     }
@@ -55,6 +63,7 @@ export class ApiClient {
     try {
       const response = await fetch(endpoint, {
         method: 'POST',
+        signal,
         headers: {
           'Content-Type': 'application/json',
           'Accept': 'application/json'
@@ -69,10 +78,13 @@ export class ApiClient {
         throw new Error(errorMsg);
       }
 
-      if (!data || data.success === false) {
+      if (!data || data.success === false || data.status === 'error' || !data.formats) {
         throw new Error(data?.error || 'Unable to extract media from the provided URL.');
       }
 
+      if (this.baseUrl && data.previewUrl?.startsWith('/api/')) {
+        data.previewUrl = this.baseUrl + data.previewUrl;
+      }
       return data;
     } catch (err) {
       if (err.name === 'TypeError' && err.message.includes('fetch')) {
@@ -89,7 +101,7 @@ export class ApiClient {
    */
   buildDownloadUrl({
     url,
-    formatId = '1080p',
+    formatId = 'auto',
     mediaType = 'video',
     trimStart = null,
     trimEnd = null,
@@ -105,8 +117,8 @@ export class ApiClient {
     params.set('formatId', formatId);
     params.set('mediaType', mediaType);
 
-    if (trimStart) params.set('trimStart', trimStart);
-    if (trimEnd) params.set('trimEnd', trimEnd);
+    if (trimStart != null) params.set('trimStart', trimStart);
+    if (trimEnd != null) params.set('trimEnd', trimEnd);
     if (embedCover !== undefined) params.set('embedCover', String(embedCover));
     if (mediaType === 'subtitles' && subtitleLang) {
       params.set('subtitleLang', subtitleLang);
@@ -167,10 +179,15 @@ export class ApiClient {
     });
 
     if (!response.ok) {
-      throw new Error(`Failed to generate ZIP archive (status ${response.status})`);
+      const failure = await response.json().catch(() => null);
+      throw new Error(typeof failure?.detail === 'string' ? failure.detail : 'Failed to generate the complete ZIP archive.');
     }
 
+    if (!response.headers.get('content-type')?.includes('application/zip')) {
+      throw new Error('Invalid album response.');
+    }
     const blob = await response.blob();
+    if (!blob.size) throw new Error('The album was empty.');
     const downloadUrl = window.URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = downloadUrl;

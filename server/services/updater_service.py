@@ -1,17 +1,16 @@
-"""Self-Healing 1-Click yt-dlp Package Updater Service.
-
-Enables automated background updates to prevent upstream extractor breakage.
-"""
-
-from __future__ import annotations
+"""Update the extractor package in the current DownMe installation."""
 
 import asyncio
-import importlib
 import logging
+import shutil
 import subprocess
 import sys
-from typing import Optional
+from importlib.metadata import PackageNotFoundError, version
+from pathlib import Path
+
 from pydantic import BaseModel
+
+from server.config import settings
 
 logger = logging.getLogger("downme.updater")
 
@@ -23,68 +22,59 @@ class UpdateResponse(BaseModel):
     message: str
 
 
+def _update_command() -> list[str]:
+    uv = shutil.which("uv")
+    if not uv:
+        return [sys.executable, "-m", "pip", "install", "-U", "yt-dlp"]
+    # Keep the lockfile in sync so the next uv run retains the upgrade.
+    root = settings.base_dir
+    if (root / "uv.lock").is_file() and Path(sys.prefix).resolve() == (root / ".venv").resolve():
+        return [uv, "sync", "--inexact", "--no-install-project", "--upgrade-package", "yt-dlp"]
+    return [uv, "pip", "install", "--python", sys.executable, "-U", "yt-dlp"]
+
+
 class UpdaterService:
+    def __init__(self):
+        self._lock = asyncio.Lock()
+
     @staticmethod
     def get_current_version() -> str:
         try:
-            import yt_dlp.version
-            importlib.reload(yt_dlp.version)
-            return yt_dlp.version.__version__
-        except Exception:
+            return version("yt-dlp")
+        except PackageNotFoundError:
             return "unknown"
 
     async def update_ytdlp(self) -> UpdateResponse:
-        prev_ver = self.get_current_version()
-        logger.info("Starting yt-dlp update check. Current version: %s", prev_ver)
-
-        # Run uv pip install -U yt-dlp or python -m pip install -U yt-dlp
-        cmd = ["uv", "pip", "install", "-U", "yt-dlp"]
-
-        def _run_cmd():
+        async with self._lock:
+            previous = self.get_current_version()
             try:
-                proc = subprocess.run(
-                    cmd,
-                    capture_output=True,
-                    text=True,
-                    timeout=60,
-                    check=False,
+                await asyncio.to_thread(
+                    subprocess.run, _update_command(), cwd=settings.base_dir,
+                    capture_output=True, timeout=60, check=True,
                 )
-                return proc.returncode, proc.stdout + proc.stderr
-            except FileNotFoundError:
-                # Fallback to python -m pip install -U yt-dlp
-                proc = subprocess.run(
-                    [sys.executable, "-m", "pip", "install", "-U", "yt-dlp"],
-                    capture_output=True,
-                    text=True,
-                    timeout=60,
-                    check=False,
+            except (OSError, subprocess.SubprocessError) as exc:
+                logger.warning("Extractor update failed: %s", exc)
+                return UpdateResponse(
+                    success=False, previousVersion=previous, currentVersion=self.get_current_version(),
+                    message="Update failed. Check the server logs and retry.",
                 )
-                return proc.returncode, proc.stdout + proc.stderr
-            except Exception as e:
-                return -1, str(e)
-
-        code, output = await asyncio.to_thread(_run_cmd)
-
-        curr_ver = self.get_current_version()
-
-        if code == 0:
-            if prev_ver != curr_ver:
-                msg = f"yt-dlp updated successfully from {prev_ver} to {curr_ver}"
+            current = self.get_current_version()
+            if current == "unknown":
+                message = "Could not verify the installed version."
+            elif current == previous:
+                message = "yt-dlp is up to date."
             else:
-                msg = "yt-dlp is up to date"
+                message = f"yt-dlp updated to {current}. Restart DownMe to use the new version."
             return UpdateResponse(
-                success=True,
-                previousVersion=prev_ver,
-                currentVersion=curr_ver,
-                message=msg,
-            )
-        else:
-            return UpdateResponse(
-                success=False,
-                previousVersion=prev_ver,
-                currentVersion=curr_ver,
-                message=f"Update failed with code {code}: {output.strip()[:200]}",
+                success=current != "unknown", previousVersion=previous, currentVersion=current,
+                message=message,
             )
 
 
 updater_service = UpdaterService()
+
+
+if __name__ == "__main__":
+    result = asyncio.run(updater_service.update_ytdlp())
+    print(result.message)
+    raise SystemExit(0 if result.success else 1)

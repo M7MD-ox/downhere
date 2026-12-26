@@ -11,22 +11,25 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
-import urllib.parse
-from typing import Any, Dict, List, Optional
+from typing import Any
+
 import httpx
 import yt_dlp
 
 from server.config import settings
 from server.extractors.base import (
+    URL_PATTERNS,
     AlbumItem,
     AudioFormat,
     BaseExtractor,
     ExtractionResponse,
-    StreamTarget,
-    URL_PATTERNS,
     VideoFormat,
 )
+from server.utils.remote import media_client
+
+logger = logging.getLogger(__name__)
 
 PINTEREST_HEADERS = {
     "User-Agent": (
@@ -49,21 +52,21 @@ class PinterestExtractor(BaseExtractor):
     async def resolve_url(self, url: str) -> str:
         """Resolve pin.it shortlinks and international domains to canonical URL."""
         try:
-            async with httpx.AsyncClient(
+            async with media_client(
                 follow_redirects=True,
                 timeout=12.0,
                 headers=PINTEREST_HEADERS,
             ) as client:
                 resp = await client.get(url)
                 return str(resp.url)
-        except Exception:
+        except httpx.HTTPError:
             return url
 
-    def _extract_pin_id(self, url: str) -> Optional[str]:
+    def _extract_pin_id(self, url: str) -> str | None:
         match = re.search(r"/pin/(\d+)", url)
         return match.group(1) if match else None
 
-    async def _fetch_pin_resource(self, pin_id: str) -> Optional[dict[str, Any]]:
+    async def _fetch_pin_resource(self, pin_id: str) -> dict[str, Any] | None:
         """Fetch pin data from Pinterest's internal PinResource API."""
         endpoint = "https://www.pinterest.com/resource/PinResource/get/"
         payload = {
@@ -80,18 +83,18 @@ class PinterestExtractor(BaseExtractor):
                 "X-Requested-With": "XMLHttpRequest",
                 "Accept": "application/json",
             }
-            async with httpx.AsyncClient(timeout=12.0, headers=headers) as client:
+            async with media_client(timeout=12.0, headers=headers) as client:
                 resp = await client.get(endpoint, params=params)
                 if resp.status_code == 200:
                     data = resp.json()
                     resource_data = data.get("resource_response", {}).get("data")
-                    if resource_data:
+                    if isinstance(resource_data, dict) and resource_data:
                         return resource_data
-        except Exception:
-            pass
+        except (httpx.HTTPError, json.JSONDecodeError, AttributeError):
+            return None
         return None
 
-    def _extract_pws_data(self, html: str) -> Optional[dict[str, Any]]:
+    def _extract_pws_data(self, html: str) -> dict[str, Any] | None:
         """Extract __PWS_DATA__ from pin HTML page."""
         match = re.search(r'<script id="__PWS_DATA__"[^>]*>([\s\S]*?)</script>', html)
         if match:
@@ -102,8 +105,8 @@ class PinterestExtractor(BaseExtractor):
                 if pins:
                     first_pin = next(iter(pins.values()))
                     return first_pin
-            except Exception:
-                pass
+            except (json.JSONDecodeError, AttributeError, TypeError):
+                return None
         return None
 
     def _extract_via_ytdlp(self, url: str) -> dict[str, Any]:
@@ -113,6 +116,7 @@ class PinterestExtractor(BaseExtractor):
             "skip_download": True,
             "extract_flat": False,
             "noplaylist": True,
+            "socket_timeout": 15,
         }
         if settings.cookies_file:
             opts["cookiefile"] = settings.cookies_file
@@ -129,15 +133,15 @@ class PinterestExtractor(BaseExtractor):
         if not pin_data:
             # Try fetching HTML
             try:
-                async with httpx.AsyncClient(
+                async with media_client(
                     follow_redirects=True,
                     timeout=12.0,
                     headers=PINTEREST_HEADERS,
                 ) as client:
                     resp = await client.get(canonical_url)
                     pin_data = self._extract_pws_data(resp.text)
-            except Exception:
-                pass
+            except httpx.HTTPError:
+                logger.debug("Unable to read Pinterest page", exc_info=True)
 
         # 2. Check if Pin contains videos
         videos_dict = (pin_data or {}).get("videos", {})
@@ -149,8 +153,8 @@ class PinterestExtractor(BaseExtractor):
                 ytdl_info = await asyncio.to_thread(self._extract_via_ytdlp, canonical_url)
                 if ytdl_info and ytdl_info.get("formats"):
                     return self._build_video_response(ytdl_info, pin_data, pin_id)
-            except Exception:
-                pass
+            except (yt_dlp.utils.DownloadError, ValueError):
+                logger.debug("Trying Pinterest resource formats", exc_info=True)
 
         if video_list:
             return self._build_resource_video_response(video_list, pin_data, pin_id)
@@ -162,23 +166,24 @@ class PinterestExtractor(BaseExtractor):
             return self._build_idea_pin_response(pages, pin_data, pin_id)
 
         # 4. Image or Animated GIF pin
-        return self._build_image_or_gif_response(pin_data, pin_id, canonical_url)
+        return self._build_image_or_gif_response(pin_data, pin_id)
 
     def _build_video_response(
         self,
         info: dict[str, Any],
-        pin_data: Optional[dict[str, Any]],
+        pin_data: dict[str, Any] | None,
         pin_id: str,
     ) -> ExtractionResponse:
         title = str(info.get("title") or (pin_data or {}).get("grid_title") or "Pinterest Video")
-        author = str(info.get("uploader") or (pin_data or {}).get("pinner", {}).get("username") or "Pinterest Creator")
+        author = str(info.get("uploader") or ((pin_data or {}).get("pinner") or {}).get("username") or "Pinterest Creator")
         duration = int(info.get("duration") or 0)
         thumbnail = info.get("thumbnail")
 
         formats = info.get("formats") or []
-        mp4_formats = [f for f in formats if f.get("ext") == "mp4" and f.get("url")]
-
-        best_video = max(mp4_formats, key=lambda f: (f.get("height") or 0)) if mp4_formats else formats[0]
+        videos = [f for f in formats if f.get("url") and f.get("vcodec") != "none"]
+        if not videos:
+            raise ValueError("No video stream was returned for this pin")
+        best_video = max(videos, key=lambda f: (f.get("ext") == "mp4", f.get("height") or 0))
         v_url = best_video.get("url")
         h = best_video.get("height") or 720
 
@@ -190,6 +195,7 @@ class PinterestExtractor(BaseExtractor):
                 resolution=f"{best_video.get('width') or 720}x{h}",
                 filesizeApprox=best_video.get("filesize") or best_video.get("filesize_approx"),
                 isDefault=True,
+                progressive=best_video.get("protocol", "https") in ("http", "https") and best_video.get("ext") == "mp4",
                 rawVideoUrl=v_url,
             )
         ]
@@ -231,20 +237,23 @@ class PinterestExtractor(BaseExtractor):
     def _build_resource_video_response(
         self,
         video_list: dict[str, Any],
-        pin_data: Optional[dict[str, Any]],
+        pin_data: dict[str, Any] | None,
         pin_id: str,
     ) -> ExtractionResponse:
         title = str((pin_data or {}).get("grid_title") or (pin_data or {}).get("title") or "Pinterest Video")
-        author = str((pin_data or {}).get("pinner", {}).get("username") or "Pinterest Creator")
-        thumbnail = (pin_data or {}).get("images", {}).get("orig", {}).get("url")
+        author = str(((pin_data or {}).get("pinner") or {}).get("username") or "Pinterest Creator")
+        images = (pin_data or {}).get("images") or {}
+        thumbnail = (images.get("orig") or {}).get("url")
 
         # video_list has keys like V_720P, V_EXP7 with { url, width, height }
         sorted_streams = sorted(
-            video_list.values(),
-            key=lambda x: (x.get("height") or 0),
+            (v for v in video_list.values() if v and v.get("url")),
+            key=lambda v: (".mp4" in v["url"], v.get("height") or 0),
             reverse=True,
         )
-        best_v = sorted_streams[0] if sorted_streams else {}
+        if not sorted_streams:
+            raise ValueError("No downloadable video stream found for this pin")
+        best_v = sorted_streams[0]
         v_url = best_v.get("url")
         h = best_v.get("height") or 720
 
@@ -254,6 +263,7 @@ class PinterestExtractor(BaseExtractor):
                 label=f"Pinterest Video ({h}p MP4)",
                 ext="mp4",
                 resolution=f"{best_v.get('width') or 720}x{h}",
+                progressive=".m3u8" not in v_url,
                 isDefault=True,
                 rawVideoUrl=v_url,
             )
@@ -283,13 +293,13 @@ class PinterestExtractor(BaseExtractor):
     def _build_idea_pin_response(
         self,
         pages: list[dict[str, Any]],
-        pin_data: Optional[dict[str, Any]],
+        pin_data: dict[str, Any] | None,
         pin_id: str,
     ) -> ExtractionResponse:
         title = str((pin_data or {}).get("grid_title") or (pin_data or {}).get("title") or "Pinterest Idea Pin")
-        author = str((pin_data or {}).get("pinner", {}).get("username") or "Pinterest Creator")
+        author = str(((pin_data or {}).get("pinner") or {}).get("username") or "Pinterest Creator")
 
-        items: List[AlbumItem] = []
+        items: list[AlbumItem] = []
         for idx, page in enumerate(pages, start=1):
             # Check for images.orig in blocks or page
             blocks = page.get("blocks") or []
@@ -299,12 +309,12 @@ class PinterestExtractor(BaseExtractor):
 
             for block in blocks:
                 # Video or image block
-                block_video = block.get("video", {}).get("video_list")
+                block_video = (block.get("video") or {}).get("video_list")
                 if block_video:
                     best = next(iter(block_video.values()), {})
                     item_url = best.get("url")
                     break
-                block_img = block.get("image", {}).get("images", {}).get("orig")
+                block_img = ((block.get("image") or {}).get("images") or {}).get("orig")
                 if block_img:
                     item_url = block_img.get("url")
                     width = block_img.get("width")
@@ -313,7 +323,7 @@ class PinterestExtractor(BaseExtractor):
 
             if not item_url:
                 # Direct page image
-                orig = page.get("images", {}).get("orig", {})
+                orig = (page.get("images") or {}).get("orig") or {}
                 item_url = orig.get("url")
                 width = orig.get("width")
                 height = orig.get("height")
@@ -355,31 +365,31 @@ class PinterestExtractor(BaseExtractor):
 
     def _build_image_or_gif_response(
         self,
-        pin_data: Optional[dict[str, Any]],
+        pin_data: dict[str, Any] | None,
         pin_id: str,
-        canonical_url: str,
     ) -> ExtractionResponse:
         title = str((pin_data or {}).get("grid_title") or (pin_data or {}).get("title") or "Pinterest Pin")
-        author = str((pin_data or {}).get("pinner", {}).get("username") or "Pinterest Creator")
+        author = str(((pin_data or {}).get("pinner") or {}).get("username") or "Pinterest Creator")
 
-        orig_img = (pin_data or {}).get("images", {}).get("orig", {})
+        orig_img = ((pin_data or {}).get("images") or {}).get("orig") or {}
         img_url = orig_img.get("url")
         w = orig_img.get("width")
         h = orig_img.get("height")
 
-        # Fallback if orig not in pin_data: inspect other image fields or construct originals URL
+        # Use the largest URL the source actually returned.
         if not img_url:
             for key in ("736x", "474x", "236x"):
-                fallback_obj = (pin_data or {}).get("images", {}).get(key)
+                fallback_obj = ((pin_data or {}).get("images") or {}).get(key)
                 if fallback_obj and fallback_obj.get("url"):
-                    # Transform e.g. /736x/ to /originals/
-                    img_url = fallback_obj["url"].replace(f"/{key}/", "/originals/")
+                    img_url = fallback_obj["url"]
                     w = fallback_obj.get("width")
                     h = fallback_obj.get("height")
                     break
 
         if not img_url:
-            img_url = (pin_data or {}).get("image_medium_url") or f"https://www.pinterest.com/pin/{pin_id}/"
+            img_url = (pin_data or {}).get("image_medium_url")
+        if not img_url:
+            raise ValueError("This pin has no downloadable image or video")
 
         # Detect animated GIF
         is_gif = (
@@ -433,54 +443,4 @@ class PinterestExtractor(BaseExtractor):
                 "thumbnail": img_url,
                 "orig": {"direct_url": img_url, "ext": media_ext},
             },
-        )
-
-    async def get_stream_target(
-        self,
-        url: str,
-        format_id: str,
-        media_type: str,
-    ) -> StreamTarget:
-        extract_res = await self.extract(url)
-
-        if media_type in ("photo", "thumbnail") or format_id in ("orig", "thumbnail", "photo", "gif", "original"):
-            target_url = extract_res.thumbnail
-            ext = "jpg"
-            if extract_res.items:
-                target_url = extract_res.items[0].url
-                ext = extract_res.items[0].ext
-
-            return StreamTarget(
-                mediaType="photo",
-                title=extract_res.title,
-                author=extract_res.author,
-                directUrl=target_url,
-                ext=ext,
-            )
-
-        if media_type == "audio":
-            best_audio = extract_res.directStreams.get("best_audio_url") or (extract_res.directStreams.get("video-hd") or {}).get("video_url")
-            return StreamTarget(
-                mediaType="audio",
-                title=extract_res.title,
-                author=extract_res.author,
-                thumbnailUrl=extract_res.thumbnail,
-                audioUrl=best_audio,
-                ext="mp3" if "mp3" in format_id else "m4a",
-                needsTranscode=True,
-                targetBitrate=320 if "320" in format_id else 160,
-            )
-
-        v_info = extract_res.directStreams.get(format_id) or extract_res.directStreams.get("video-hd")
-        v_url = v_info.get("video_url") if v_info else None
-
-        return StreamTarget(
-            mediaType="video",
-            title=extract_res.title,
-            author=extract_res.author,
-            thumbnailUrl=extract_res.thumbnail,
-            videoUrl=v_url,
-            directUrl=v_url,
-            ext="mp4",
-            isDashMerge=False,
         )

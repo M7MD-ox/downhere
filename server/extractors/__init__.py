@@ -1,7 +1,5 @@
 """DownMe Extractor Registry & Factory."""
 
-from typing import Optional
-
 from server.extractors.base import BaseExtractor
 from server.extractors.facebook import FacebookExtractor
 from server.extractors.pinterest import PinterestExtractor
@@ -24,4 +22,4 @@ def get_extractor(url: str) -> BaseExtractor:
     for extractor in EXTRACTORS:
         if extractor.can_handle(clean_url):
             return extractor
-    raise ValueError(f"No extractor available for URL: {url}")
+    raise ValueError("A valid HTTP or HTTPS media link is required")

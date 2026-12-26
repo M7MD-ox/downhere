@@ -36,7 +36,7 @@ export function extractUrlFromText(text) {
   // If the string is already a direct URL
   try {
     const directUrl = new URL(trimmed);
-    if (directUrl.protocol === 'http:' || directUrl.protocol === 'https:') {
+    if (!/\s/.test(trimmed) && ['http:', 'https:'].includes(directUrl.protocol)) {
       return directUrl.href;
     }
   } catch {
@@ -62,7 +62,7 @@ export function extractUrlFromText(text) {
     const parsed = new URL(matchedUrl);
     return parsed.href;
   } catch {
-    return matchedUrl;
+    return null;
   }
 }
 

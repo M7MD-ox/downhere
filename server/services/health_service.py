@@ -8,7 +8,8 @@ from __future__ import annotations
 
 import asyncio
 import time
-from typing import Any, Dict, Optional
+from typing import Any
+
 import httpx
 from pydantic import BaseModel
 
@@ -34,20 +35,20 @@ PROBE_HEADERS = {
 class PlatformStatus(BaseModel):
     status: str  # "operational" | "degraded" | "offline"
     latencyMs: int
-    lastChecked: Optional[str] = None
+    lastChecked: str | None = None
 
 
 class HealthResponse(BaseModel):
     status: str  # "healthy" | "degraded"
     version: str
-    platforms: Dict[str, PlatformStatus]
-    engine: Optional[Dict[str, Any]] = None
+    platforms: dict[str, PlatformStatus]
+    engine: dict[str, Any] | None = None
 
 
 class HealthService:
     def __init__(self, cache_ttl_seconds: int = 60):
         self.cache_ttl = cache_ttl_seconds
-        self._cached_health: Optional[HealthResponse] = None
+        self._cached_health: HealthResponse | None = None
         self._last_probe_time: float = 0
         self._lock = asyncio.Lock()
 
@@ -62,15 +63,15 @@ class HealthService:
             resp = await client.get(target_url, timeout=5.0)
             latency = int((time.perf_counter() - t0) * 1000)
             # Accept any reasonable HTTP status (200, 204, 301, 302)
-            if resp.status_code in (200, 204, 301, 302, 403):
+            if resp.status_code in (200, 204, 301, 302):
                 return PlatformStatus(status="operational", latencyMs=max(1, latency))
             return PlatformStatus(status="degraded", latencyMs=latency)
-        except Exception:
+        except httpx.HTTPError:
             latency = int((time.perf_counter() - t0) * 1000)
             return PlatformStatus(status="degraded", latencyMs=latency)
 
     async def check_health(self, force: bool = False) -> HealthResponse:
-        now = time.time()
+        now = time.monotonic()
         async with self._lock:
             if not force and self._cached_health and (now - self._last_probe_time) < self.cache_ttl:
                 return self._cached_health
@@ -78,7 +79,6 @@ class HealthService:
             async with httpx.AsyncClient(
                 headers=PROBE_HEADERS,
                 follow_redirects=True,
-                verify=False,
             ) as client:
                 tasks = [
                     self._probe_single_platform(client, p, url)

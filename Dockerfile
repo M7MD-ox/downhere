@@ -13,8 +13,8 @@ WORKDIR /app
 # Install uv for fast, reproducible dependency installation
 RUN pip install --no-cache-dir uv
 
-COPY pyproject.toml uv.lock* ./
-RUN uv sync --no-dev --frozen || uv sync --no-dev
+COPY pyproject.toml uv.lock ./
+RUN uv sync --no-dev --frozen --no-install-project
 
 COPY server/ ./server/
 COPY src/ ./src/
@@ -27,4 +27,4 @@ ENV PORT=3000
 
 EXPOSE 3000
 
-CMD ["uv", "run", "python", "run_app.py"]
+CMD ["/app/.venv/bin/python", "run_app.py"]

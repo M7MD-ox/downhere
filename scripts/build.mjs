@@ -41,6 +41,8 @@ copyDir(path.join(rootDir, 'public', 'fonts'), path.join(distDir, 'fonts'));
 copyDir(path.join(rootDir, 'public', 'icons'), path.join(distDir, 'icons'));
 copyDir(path.join(rootDir, 'public', 'shortcuts'), path.join(distDir, 'shortcuts'));
 
+fs.copyFileSync(path.join(distDir, 'shortcuts', 'downhere.shortcut'), path.join(distDir, 'shortcuts', 'DownMe.shortcut'));
+
 const rootPublicFiles = ['manifest.webmanifest', 'sw.js', 'offline.html', 'favicon.svg', 'favicon.png'];
 for (const file of rootPublicFiles) {
   const p = path.join(rootDir, 'public', file);

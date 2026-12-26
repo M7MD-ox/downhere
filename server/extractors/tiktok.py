@@ -9,21 +9,25 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any
+
 import httpx
 import yt_dlp
 
 from server.config import settings
 from server.extractors.base import (
+    URL_PATTERNS,
     AlbumItem,
     AudioFormat,
     BaseExtractor,
     ExtractionResponse,
-    StreamTarget,
-    URL_PATTERNS,
     VideoFormat,
 )
+from server.utils.remote import media_client
+
+logger = logging.getLogger(__name__)
 
 TIKTOK_HEADERS = {
     "User-Agent": (
@@ -48,17 +52,17 @@ class TikTokExtractor(BaseExtractor):
     async def resolve_url(self, url: str) -> str:
         """Resolve vm.tiktok.com, vt.tiktok.com, or tiktok.com/t/ shortlinks."""
         try:
-            async with httpx.AsyncClient(
+            async with media_client(
                 follow_redirects=True,
                 timeout=12.0,
                 headers=TIKTOK_HEADERS,
             ) as client:
                 resp = await client.get(url)
                 return str(resp.url)
-        except Exception:
+        except httpx.HTTPError:
             return url
 
-    def _parse_rehydration_json(self, html: str) -> Optional[dict[str, Any]]:
+    def _parse_rehydration_json(self, html: str) -> dict[str, Any] | None:
         """Extract itemStruct from __UNIVERSAL_DATA_FOR_REHYDRATION__ or SIGI_STATE."""
         # 1. Try __UNIVERSAL_DATA_FOR_REHYDRATION__
         univ_match = re.search(
@@ -78,8 +82,8 @@ class TikTokExtractor(BaseExtractor):
                 item = detail.get("itemInfo", {}).get("itemStruct")
                 if item:
                     return item
-            except Exception:
-                pass
+            except (json.JSONDecodeError, AttributeError, TypeError):
+                logger.debug("Invalid TikTok rehydration data", exc_info=True)
 
         # 2. Try SIGI_STATE
         sigi_match = re.search(
@@ -90,12 +94,12 @@ class TikTokExtractor(BaseExtractor):
             try:
                 data = json.loads(sigi_match.group(1))
                 item_module = data.get("ItemModule", {})
-                if item_module:
+                if isinstance(item_module, dict) and item_module:
                     # Pick first item
                     first_key = next(iter(item_module))
                     return item_module[first_key]
-            except Exception:
-                pass
+            except (json.JSONDecodeError, AttributeError, TypeError):
+                logger.debug("Invalid TikTok SIGI_STATE", exc_info=True)
 
         return None
 
@@ -106,16 +110,17 @@ class TikTokExtractor(BaseExtractor):
             "skip_download": True,
             "extract_flat": False,
             "noplaylist": True,
+            "socket_timeout": 15,
         }
         if settings.cookies_file:
             opts["cookiefile"] = settings.cookies_file
         with yt_dlp.YoutubeDL(opts) as ydl:
             return ydl.extract_info(url, download=False) or {}
 
-    async def _extract_via_tikwm(self, url: str) -> Optional[ExtractionResponse]:
+    async def _extract_via_tikwm(self, url: str) -> ExtractionResponse | None:
         """Fast watermark-free TikTok extraction via TikWM API."""
         try:
-            async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
+            async with media_client(timeout=15.0, follow_redirects=True) as client:
                 resp = await client.get("https://www.tikwm.com/api/", params={"url": url, "hd": 1})
                 if resp.status_code != 200:
                     return None
@@ -124,7 +129,7 @@ class TikTokExtractor(BaseExtractor):
                     return None
                 d = payload["data"]
 
-            def _abs(u: Optional[str]) -> Optional[str]:
+            def _abs(u: str | None) -> str | None:
                 if not u:
                     return None
                 return f"https://www.tikwm.com{u}" if u.startswith("/") else u
@@ -185,7 +190,7 @@ class TikTokExtractor(BaseExtractor):
             if not hd_url and not sd_url:
                 return None
 
-            video_formats: List[VideoFormat] = []
+            video_formats: list[VideoFormat] = []
             direct_streams: dict[str, Any] = {
                 "title": title,
                 "author": author,
@@ -260,7 +265,7 @@ class TikTokExtractor(BaseExtractor):
                 canDownloadAsZip=False,
                 directStreams=direct_streams,
             )
-        except Exception:
+        except (httpx.HTTPError, ValueError, AttributeError, TypeError):
             return None
 
     async def extract(self, url: str) -> ExtractionResponse:
@@ -274,15 +279,15 @@ class TikTokExtractor(BaseExtractor):
         # Fallback: Web scrape for rehydration data (detects photo slideshows)
         html = ""
         try:
-            async with httpx.AsyncClient(
+            async with media_client(
                 follow_redirects=True,
                 timeout=15.0,
                 headers=TIKTOK_HEADERS,
             ) as client:
                 resp = await client.get(canonical_url)
                 html = resp.text
-        except Exception:
-            pass
+        except httpx.HTTPError:
+            logger.debug("Unable to read TikTok page", exc_info=True)
 
         item_struct = self._parse_rehydration_json(html) if html else None
 
@@ -291,14 +296,18 @@ class TikTokExtractor(BaseExtractor):
             return self._build_photo_album_response(item_struct, canonical_url)
 
         # Video post: Extract using yt-dlp for best CDN streams and reliability
-        ytdl_info: Optional[dict[str, Any]] = None
+        ytdl_info: dict[str, Any] | None = None
         try:
             ytdl_info = await asyncio.to_thread(self._extract_via_ytdlp, canonical_url)
-        except Exception:
-            pass
+        except (yt_dlp.utils.DownloadError, ValueError):
+            logger.debug("Trying TikTok fallback", exc_info=True)
 
         if ytdl_info:
-            return self._build_ytdl_video_response(ytdl_info, canonical_url)
+            try:
+                return self._build_ytdl_video_response(ytdl_info, canonical_url)
+            except ValueError:
+                if not item_struct:
+                    raise
 
         # If yt-dlp failed but itemStruct exists from HTML:
         if item_struct:
@@ -318,7 +327,7 @@ class TikTokExtractor(BaseExtractor):
         author = str(author_info.get("nickname") or author_info.get("uniqueId") or "TikTok Creator")
 
         image_posts = item.get("imagePost", {}).get("images", [])
-        album_items: List[AlbumItem] = []
+        album_items: list[AlbumItem] = []
 
         for idx, img in enumerate(image_posts, start=1):
             url_list = img.get("imageURL", {}).get("urlList") or []
@@ -341,7 +350,7 @@ class TikTokExtractor(BaseExtractor):
         # Background music
         music = item.get("music") or {}
         music_url = music.get("playUrl")
-        audio_formats: List[AudioFormat] = []
+        audio_formats: list[AudioFormat] = []
         if music_url:
             audio_formats.append(
                 AudioFormat(
@@ -420,12 +429,14 @@ class TikTokExtractor(BaseExtractor):
             best_video = {"url": info.get("url"), "height": 1080, "ext": "mp4"}
 
         v_url = best_video.get("url") or info.get("url")
+        if not v_url:
+            raise ValueError("No playable TikTok video stream was returned")
         w = best_video.get("width") or 0
         h = best_video.get("height") or 0
         tier = min(w, h) if (w and h) else h
         q_label = f"MP4 Watermark-Free ({tier}p)" if tier else "MP4 Watermark-Free (Original)"
 
-        video_formats: List[VideoFormat] = [
+        video_formats: list[VideoFormat] = [
             VideoFormat(
                 formatId="nowatermark",
                 label=q_label,
@@ -438,7 +449,7 @@ class TikTokExtractor(BaseExtractor):
         ]
 
         # Audio formats
-        audio_formats: List[AudioFormat] = [
+        audio_formats: list[AudioFormat] = [
             AudioFormat(
                 formatId="mp3-320",
                 label="MP3 High Quality (320 kbps)",
@@ -502,6 +513,8 @@ class TikTokExtractor(BaseExtractor):
             if play_addrs:
                 v_url = play_addrs[0]
 
+        if not v_url:
+            raise ValueError("No playable TikTok video stream was returned")
         h = video.get("height") or 1080
         thumbnail = video.get("cover")
 
@@ -549,49 +562,4 @@ class TikTokExtractor(BaseExtractor):
             items=None,
             canDownloadAsZip=False,
             directStreams=direct_streams,
-        )
-
-    async def get_stream_target(
-        self,
-        url: str,
-        format_id: str,
-        media_type: str,
-    ) -> StreamTarget:
-        extract_res = await self.extract(url)
-
-        if media_type in ("photo", "thumbnail") or format_id in ("thumbnail", "photo", "original", "orig"):
-            return StreamTarget(
-                mediaType="photo",
-                title=extract_res.title,
-                author=extract_res.author,
-                directUrl=extract_res.thumbnail,
-                ext="jpg",
-            )
-
-        best_audio_url = extract_res.directStreams.get("best_audio_url")
-
-        if media_type == "audio":
-            return StreamTarget(
-                mediaType="audio",
-                title=extract_res.title,
-                author=extract_res.author,
-                thumbnailUrl=extract_res.thumbnail,
-                audioUrl=best_audio_url,
-                ext="mp3" if "mp3" in format_id else "m4a",
-                needsTranscode=True,
-                targetBitrate=320 if "320" in format_id else 160,
-            )
-
-        v_info = extract_res.directStreams.get(format_id) or extract_res.directStreams.get("nowatermark")
-        v_url = v_info.get("video_url") if v_info else None
-
-        return StreamTarget(
-            mediaType="video",
-            title=extract_res.title,
-            author=extract_res.author,
-            thumbnailUrl=extract_res.thumbnail,
-            videoUrl=v_url,
-            directUrl=v_url,
-            ext="mp4",
-            isDashMerge=False,
         )

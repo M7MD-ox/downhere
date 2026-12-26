@@ -15,10 +15,14 @@ export function formatSrtTime(ms) {
   return `${hours}:${mins}:${secs},${millis}`;
 }
 
+function decodeCodePoint(entity, number) {
+  return number <= 0x10ffff ? String.fromCodePoint(number) : entity;
+}
+
 export function decodeHtmlEntities(str) {
   return String(str || '')
-    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))
-    .replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(parseInt(dec, 10)))
+    .replace(/&#x([0-9a-f]+);/gi, (entity, hex) => decodeCodePoint(entity, parseInt(hex, 16)))
+    .replace(/&#(\d+);/g, (entity, dec) => decodeCodePoint(entity, parseInt(dec, 10)))
     .replace(/&amp;/g, '&')
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
@@ -44,15 +48,14 @@ export function timedTextXmlToSrt(xml) {
 
 export function extractMetaTags(html, property) {
   if (!html) return [];
-  const escaped = property.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const results = [];
-  const re1 = new RegExp(`<meta[^>]+property=["']${escaped}["'][^>]+content=["']([^"']+)["']`, 'gi');
-  const re2 = new RegExp(`<meta[^>]+content=["']([^"']+)["'][^>]+property=["']${escaped}["']`, 'gi');
-  let m;
-  while ((m = re1.exec(html)) !== null) results.push(decodeHtmlEntities(m[1]));
-  while ((m = re2.exec(html)) !== null) {
-    const val = decodeHtmlEntities(m[1]);
-    if (!results.includes(val)) results.push(val);
+  for (const [tag] of html.matchAll(/<meta\b[^>]*>/gi)) {
+    const attrs = Object.fromEntries(Array.from(tag.matchAll(/\s(property|content)\s*=\s*(["'])(.*?)\2/gi),
+      ([, key, , content]) => [key.toLowerCase(), content]));
+    if (attrs.property?.toLowerCase() === property.toLowerCase() && attrs.content) {
+      const content = decodeHtmlEntities(attrs.content);
+      if (!results.includes(content)) results.push(content);
+    }
   }
   return results;
 }

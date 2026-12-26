@@ -6,14 +6,57 @@ SPA fallback, security barriers, and API endpoint integration.
 
 from __future__ import annotations
 
+import asyncio
 import io
-import json
+import socket
+import subprocess
 import zipfile
+from unittest.mock import patch
+
+import httpx
 from fastapi.testclient import TestClient
 
 from server.main import app
+from server.services.updater_service import updater_service
 
 client = TestClient(app)
+
+
+def public_dns(host, *args, **kwargs):
+    return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))]
+
+
+async def sample_source(transport, request):
+    path = request.url.path
+    if path == "/resource/PinResource/get/":
+        return httpx.Response(200, json={"resource_response": {"data": {
+            "images": {"orig": {"url": "https://cdn.example.org/cover.jpg"}},
+            "videos": {"video_list": {"V_720P": {"url": "https://cdn.example.org/pin.mp4", "height": 720}}},
+        }}})
+    if path == "/api/":
+        return httpx.Response(200, json={"code": 0, "data": {
+            "images": ["https://cdn.example.org/image/jpeg", "https://cdn.example.org/image/png"]
+        }})
+    if path == "/unavailable.jpg":
+        return httpx.Response(200 if request.method == "HEAD" else 404, headers={"Content-Type": "image/jpeg"})
+    if path.endswith(("jpeg", ".jpg")):
+        return httpx.Response(200, headers={"Content-Type": "image/jpeg"}, content=b"\xff\xd8\xff\xd9")
+    if path.endswith("png"):
+        return httpx.Response(200, headers={"Content-Type": "image/png"}, content=b"\x89PNG")
+    if path.endswith(".mp4") and request.headers.get("Range") == "bytes=2-4":
+        return httpx.Response(206, headers={"Content-Type": "video/mp4", "Content-Range": "bytes 2-4/6"},
+                              content=b"cde")
+    if path.endswith(".mp4"):
+        return httpx.Response(200, headers={"Content-Type": "video/mp4"}, content=b"abcdef")
+    if path == "/missing":
+        return httpx.Response(404)
+    return httpx.Response(200, headers={"Content-Type": "text/html"}, text="No media")
+
+
+def offline_source(test):
+    return patch("socket.getaddrinfo", public_dns)(
+        patch.object(httpx.AsyncHTTPTransport, "handle_async_request", sample_source)(test)
+    )
 
 
 def test_root_and_index_html():
@@ -47,7 +90,7 @@ def test_root_and_index_html():
             assert f'src="{script}"' in content, f"Missing script tag for {script}"
 
         # 4. Service Worker Registration
-        assert "navigator.serviceWorker.register('/sw.js'" in content
+        assert "navigator.serviceWorker.register('/sw.js'" in client.get("/js/app.js").text
 
         # 5. Core DOM IDs
         required_ids = [
@@ -173,6 +216,7 @@ def test_api_404_isolation():
     assert resp.json() == {"detail": "API route not found"}
 
 
+@offline_source
 def test_api_health():
     """Verify /api/health returns operational status and 4 platform probes."""
     resp = client.get("/api/health")
@@ -188,7 +232,7 @@ def test_api_health():
 
 def test_api_system_update():
     """Verify /api/system/update endpoint returns valid yt-dlp status."""
-    resp = client.post("/api/system/update")
+    resp = client.post("/api/system/update", json={"checkOnly": True})
     assert resp.status_code == 200
     assert resp.headers.get("content-type") == "application/json"
     data = resp.json()
@@ -196,6 +240,8 @@ def test_api_system_update():
     assert "currentVersion" in data
 
 
+@offline_source
+@patch("yt_dlp.YoutubeDL.YoutubeDL.extract_info", lambda *args, **kwargs: {})
 def test_api_extract_validation():
     """Verify /api/extract validates input and rejects invalid URLs with 400."""
     empty_resp = client.post("/api/extract", json={"url": "   "})
@@ -205,6 +251,10 @@ def test_api_extract_validation():
     assert unsupported_resp.status_code == 400
 
 
+@offline_source
+@patch("yt_dlp.YoutubeDL.YoutubeDL.extract_info", lambda *args, **kwargs: {"id": "sample", "formats": [
+    {"url": "https://cdn.example.org/sample.mp4", "vcodec": "h264", "acodec": "aac", "ext": "mp4"}
+]})
 def test_api_download_thumbnail():
     """Verify /api/download retrieves thumbnails with valid image/jpeg headers."""
     yt_url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
@@ -219,6 +269,7 @@ def test_api_download_thumbnail():
     assert resp.content[:2] == b"\xff\xd8"  # JPEG Magic Bytes
 
 
+@offline_source
 def test_api_download_zip():
     """Verify /api/download/zip streams a valid in-memory zip archive."""
     payload = {
@@ -241,35 +292,138 @@ def test_api_download_zip():
         assert "test2.png" in namelist
 
 
+@offline_source
+def test_album_index_downloads_selected_image_and_rejects_unknown_index():
+    """Album selection and image MIME type must agree."""
+    params = {"url": "https://www.tiktok.com/@test/photo/123", "mediaType": "photo",
+              "formatId": "original", "itemIndex": 1, "inline": 1}
+    response = client.get("/api/download", params=params)
+    assert response.status_code == 200
+    assert response.content == b"\x89PNG"
+    assert response.headers["content-disposition"].startswith("inline;")
+    assert response.headers["content-type"] == "image/png"
+    assert client.get("/api/download", params={**params, "itemIndex": 2}).status_code == 404
+
+
+@offline_source
+def test_original_video_range_returns_the_selected_bytes():
+    """An original video must support seeking without being mistaken for a photo."""
+    url = "https://cdn.example.org/clip.mp4"
+    extracted = client.post("/api/extract", json={"url": url}).json()
+    assert extracted["serverProcessing"]
+    params = {"url": url, "formatId": extracted["formats"]["video"][0]["formatId"]}
+    response = client.get("/api/download", params=params, headers={"Range": "bytes=2-4"})
+    assert response.status_code == 206 and response.content == b"cde"
+    assert response.headers["content-range"] == "bytes 2-4/6"
+    assert 'filename="clip.mp4"' in response.headers["content-disposition"]
+
+
+@offline_source
+def test_incomplete_album_is_not_served_as_success():
+    """A missing image must not result in a partial ZIP."""
+    items = [{"index": i, "url": f"https://cdn.example.org/{path}"}
+             for i, path in enumerate(["image/jpeg", "missing"])]
+    response = client.post("/api/download/zip", json={"items": items})
+    assert response.status_code == 502 and "detail" in response.json()
+
+
+@offline_source
+def test_missing_qualities_do_not_silently_download_a_different_format():
+    url = "https://cdn.example.org/original.mp4"
+    assert client.get("/api/download", params={"url": url}).content == b"abcdef"
+    for kind, fmt in (("video", "1080p"), ("audio", "mp3-512")):
+        result = client.get("/api/download", params={"url": url, "mediaType": kind, "formatId": fmt})
+        assert result.status_code == 404
+
+
+def test_invalid_trim_times_are_rejected_before_extraction():
+    """Non-finite, malformed and empty trim intervals cannot start a download."""
+    for end in ("NaN", "Inf", "1:60", "0", "12:60:00", "1e300"):
+        response = client.get("/api/download", params={"url": "https://example.org/clip.mp4", "trimEnd": end})
+        assert response.status_code == 400
+        assert any(word in response.json()["detail"].lower() for word in ("trim", "timecode"))
+
+
+@offline_source
+def test_missing_image_fails_before_stream_headers_are_sent():
+    """A failed image fetch must return JSON instead of a successful empty stream."""
+    params = {"url": "https://cdn.example.org/unavailable.jpg", "mediaType": "photo"}
+    response = client.get("/api/download", params=params)
+    assert response.status_code == 404 and response.json()["detail"]
+
+
+@offline_source
+@patch("yt_dlp.YoutubeDL.YoutubeDL.extract_info", lambda *args, **kwargs: {})
+def test_pin_resource_video_has_a_usable_preview_and_thumbnail():
+    """Pinterest resource fallback must expose URLs instead of thumbnail objects."""
+    response = client.post("/api/extract", json={"url": "https://www.pinterest.com/pin/123/"})
+    assert response.status_code == 200
+    assert response.json()["thumbnail"] == "https://cdn.example.org/cover.jpg"
+    assert response.json()["previewUrl"] == "https://cdn.example.org/pin.mp4"
+
+
+@patch("socket.getaddrinfo", public_dns)
+def test_photo_download_recovers_from_one_connection_drop():
+    attempts = 0
+
+    async def unreliable_source(transport, request):
+        nonlocal attempts
+        if request.method == "GET":
+            attempts += 1
+            if attempts == 1:
+                raise httpx.ReadError("Connection dropped", request=request)
+        return await sample_source(transport, request)
+
+    with patch.object(httpx.AsyncHTTPTransport, "handle_async_request", unreliable_source):
+        response = client.get("/api/download", params={
+            "url": "https://cdn.example.org/retry.png", "mediaType": "photo",
+        })
+    assert response.status_code == 200
+    assert response.content == b"\x89PNG"
+    assert attempts == 2
+
+
+@offline_source
+def test_download_filenames_preserve_the_extension_and_fit_windows():
+    from urllib.parse import unquote
+
+    for name in ("CON.other", "صورة" * 100, "عربي.png"):
+        response = client.get("/api/download", params={
+            "url": "https://cdn.example.org/title.png", "mediaType": "photo", "filename": name,
+        })
+        assert response.status_code == 200
+        filename = unquote(response.headers["content-disposition"].split("UTF-8''")[1])
+        assert len(filename.encode()) <= 180
+        assert filename.endswith(".png") and filename.count(".png") == 1
+        assert not filename.startswith("CON.")
+
+
+def test_update_errors_and_version_changes_are_reported():
+    with patch("server.services.updater_service.subprocess.run", side_effect=subprocess.TimeoutExpired("uv", 60)):
+        failed = asyncio.run(updater_service.update_ytdlp())
+    assert not failed.success
+    with patch("server.services.updater_service.subprocess.run") as install, patch.object(
+        updater_service, "get_current_version", side_effect=["1.0", "2.0"]
+    ):
+        updated = asyncio.run(updater_service.update_ytdlp())
+    install.assert_called_once()
+    assert updated.success and updated.previousVersion == "1.0" and updated.currentVersion == "2.0"
+
+
+@patch.object(updater_service, "update_ytdlp")
+def test_remote_updates_are_rejected(update):
+    """An anonymous request cannot modify the installed packages."""
+    assert client.post("/api/system/update").status_code == 403
+    update.assert_not_called()
+
+
 if __name__ == "__main__":
-    import sys
-    import inspect
+    import unittest
 
-    current_module = sys.modules[__name__]
-    test_functions = [
-        obj for name, obj in inspect.getmembers(current_module)
-        if inspect.isfunction(obj) and name.startswith("test_")
-    ]
-
-    print("=" * 65)
-    print("  DownMe Milestone M4 Full-Stack Verification Suite")
-    print(f"  Discovered {len(test_functions)} Integration Tests")
-    print("=" * 65)
-
-    passed = 0
-    failed = 0
-    for test_fn in test_functions:
-        doc = (test_fn.__doc__ or "").strip().splitlines()[0]
-        try:
-            test_fn()
-            print(f"  [PASS] {test_fn.__name__} - {doc}")
-            passed += 1
-        except Exception as exc:
-            print(f"  [FAIL] {test_fn.__name__} - {doc}")
-            print(f"         Error: {exc}")
-            failed += 1
-
-    print("=" * 65)
-    print(f"  Result: {passed} passed, {failed} failed.")
-    print("=" * 65)
-    sys.exit(0 if failed == 0 else 1)
+    suite = unittest.TestSuite(
+        unittest.FunctionTestCase(fn)
+        for name, fn in sorted(globals().items())
+        if name.startswith("test_") and callable(fn)
+    )
+    result = unittest.TextTestRunner(verbosity=2).run(suite)
+    raise SystemExit(0 if result.wasSuccessful() and result.testsRun else 1)

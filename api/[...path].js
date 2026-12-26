@@ -1,4 +1,4 @@
-import { Readable } from 'node:stream';
+import { openStream, pipeResponse, readLimited } from './_lib/streams.js';
 import {
   MAX_JSON_BYTES,
   MAX_ZIP_ITEMS,
@@ -35,11 +35,11 @@ function parseYouTubeId(rawUrl) {
   try {
     const u = new URL(rawUrl);
     const host = u.hostname.toLowerCase();
-    if (host.includes('youtu.be')) {
+    if (matchesHost(host, 'youtu.be')) {
       const seg = u.pathname.split('/').filter(Boolean)[0];
       if (seg && /^[A-Za-z0-9_-]{11}$/.test(seg)) return seg;
     }
-    if (host.includes('youtube.com') || host.includes('youtube-nocookie.com')) {
+    if (matchesHost(host, 'youtube.com', 'youtube-nocookie.com')) {
       const v = u.searchParams.get('v');
       if (v && /^[A-Za-z0-9_-]{11}$/.test(v)) return v;
       const parts = u.pathname.split('/').filter(Boolean);
@@ -56,26 +56,18 @@ function parseYouTubeId(rawUrl) {
   return null;
 }
 
+function matchesHost(host, ...domains) {
+  return domains.some((domain) => host === domain || host.endsWith('.' + domain));
+}
+
 function detectPlatform(rawUrl) {
   const host = new URL(rawUrl).hostname.toLowerCase();
-  if (host.includes('youtube.com') || host.includes('youtu.be') || host.includes('music.youtube.com')) {
-    return 'youtube';
-  }
-  if (host.includes('tiktok.com')) return 'tiktok';
-  if (host.includes('pinterest.') || host.includes('pin.it')) return 'pinterest';
-  if (host.includes('facebook.com') || host.includes('fb.watch') || host.includes('fb.com')) {
-    return 'facebook';
-  }
-  if (host.includes('instagram.com')) return 'instagram';
-  if (
-    host === 'x.com' ||
-    host.endsWith('.x.com') ||
-    host.includes('twitter.com') ||
-    host.includes('fxtwitter.com') ||
-    host.includes('vxtwitter.com')
-  ) {
-    return 'twitter';
-  }
+  if (matchesHost(host, 'youtube.com', 'youtube-nocookie.com', 'youtu.be')) return 'youtube';
+  if (matchesHost(host, 'tiktok.com')) return 'tiktok';
+  if (matchesHost(host, 'pin.it') || /(^|\.)pinterest\.(?:[a-z]{2,3}|com?\.[a-z]{2})$/.test(host)) return 'pinterest';
+  if (matchesHost(host, 'facebook.com', 'fb.watch', 'fb.com')) return 'facebook';
+  if (matchesHost(host, 'instagram.com', 'instagr.am')) return 'instagram';
+  if (matchesHost(host, 'x.com', 'twitter.com', 'fxtwitter.com', 'vxtwitter.com')) return 'twitter';
   return 'universal';
 }
 
@@ -495,6 +487,7 @@ async function fetchYouTubeCliptoFallback(rawUrl, videoId) {
       headers: { 'User-Agent': BROWSER_UA, Range: 'bytes=0-0' },
       signal: AbortSignal.timeout(4000),
     }).catch(() => null);
+    await probeRes?.body?.cancel();
     if (!probeRes || (probeRes.status !== 200 && probeRes.status !== 206)) {
       return null;
     }
@@ -604,7 +597,10 @@ async function extractTikTok(rawUrl) {
     if (cliptoTt) return cliptoTt;
     throw new Error(json?.msg || (apiRes ? `TikTok extractor returned HTTP ${apiRes.status}.` : 'Could not extract this TikTok link.'));
   }
-  const d = json.data;
+  const d = { ...json.data };
+  for (const key of ['origin_cover', 'cover', 'music', 'play', 'hdplay']) {
+    if (d[key]) d[key] = new URL(d[key], 'https://www.tikwm.com').href;
+  }
   const title = (d.title || '').trim() || `TikTok by ${d.author?.nickname || d.author?.unique_id || 'Creator'}`;
   const author = d.author?.nickname || d.author?.unique_id || 'TikTok';
   const thumbnail = d.origin_cover || d.cover || '';
@@ -628,7 +624,7 @@ async function extractTikTok(rawUrl) {
   if (Array.isArray(d.images) && d.images.length > 0) {
     const photos = d.images.map((imgUrl, idx) => ({
       index: idx,
-      url: imgUrl,
+      url: new URL(imgUrl, 'https://www.tikwm.com').href,
       ext: 'jpg',
       label: `Photo ${idx + 1}`,
     }));
@@ -712,7 +708,7 @@ async function extractTikTok(rawUrl) {
 }
 
 async function extractPinterest(rawUrl) {
-  const res = await fetch(rawUrl, {
+  const res = await safeFetch(rawUrl, {
     headers: {
       'User-Agent': BROWSER_UA,
       'Accept-Language': 'en-US,en;q=0.9',
@@ -785,38 +781,6 @@ async function extractPinterest(rawUrl) {
 
   const extMatch = bestImg.match(/\.([a-z0-9]{3,4})(?:\?|$)/i);
   const ext = extMatch ? extMatch[1].toLowerCase() : 'jpg';
-  const isGif = ext === 'gif';
-
-  if (isGif) {
-    return {
-      status: 'success',
-      platform: 'pinterest',
-      type: 'gif',
-      title,
-      author: 'Pinterest',
-      thumbnail: bestImg,
-      duration: null,
-      previewUrl: bestImg,
-      formats: {
-        video: [
-          {
-            format_id: 'gif',
-            quality: 'Original GIF',
-            label: 'Original GIF',
-            ext: 'gif',
-            url: bestImg,
-            ua: BROWSER_UA,
-            default: true,
-          },
-        ],
-        audio: [],
-      },
-      photos: [{ index: 0, url: bestImg, ext: 'gif', label: 'Original GIF' }],
-      subtitles: [],
-      capabilities: { canTrim: false, canSelectQuality: false, hasSubtitles: false },
-    };
-  }
-
   return {
     status: 'success',
     platform: 'pinterest',
@@ -834,23 +798,26 @@ async function extractPinterest(rawUrl) {
 }
 
 async function extractGeneric(rawUrl) {
-  let res = await safeFetch(rawUrl, {
-    method: 'HEAD',
+  // A successful HEAD has no body, so Open Graph metadata requires a GET.
+  const res = await safeFetch(rawUrl, {
     headers: { 'User-Agent': BROWSER_UA },
-    signal: AbortSignal.timeout(10000),
-  }).catch(() => null);
-
-  if (!res || !res.ok) {
-    res = await safeFetch(rawUrl, {
-      method: 'GET',
-      headers: { 'User-Agent': BROWSER_UA },
-      signal: AbortSignal.timeout(10000),
-    });
+    signal: AbortSignal.timeout(15000),
+  });
+  if (!res.ok) {
+    await res.body?.cancel();
+    throw new Error('Media source returned HTTP ' + res.status);
   }
-
   const ct = (res.headers.get('content-type') || '').toLowerCase();
-  const host = new URL(rawUrl).hostname;
-  const rawBaseName = decodeURIComponent(new URL(rawUrl).pathname.split('/').pop() || host);
+  if (!ct.includes('text/html')) await res.body?.cancel();
+  const source = new URL(res.url || rawUrl);
+  const host = source.hostname;
+  const encodedName = source.pathname.split('/').pop() || host;
+  let rawBaseName;
+  try {
+    rawBaseName = decodeURIComponent(encodedName);
+  } catch {
+    rawBaseName = encodedName;
+  }
   const baseName = rawBaseName.replace(/\.(?:mp4|webm|mp3|m4a|ogg|wav|jpg|jpeg|png|gif|webp)$/i, '') || host;
 
   if (ct.startsWith('image/')) {
@@ -872,7 +839,8 @@ async function extractGeneric(rawUrl) {
   }
 
   if (ct.startsWith('audio/')) {
-    const ext = ct.includes('mpeg') ? 'mp3' : ct.includes('mp4') ? 'm4a' : 'mp3';
+    const ext = ct.includes('ogg') ? 'ogg' : ct.includes('wav') ? 'wav' :
+      ct.includes('webm') ? 'webm' : ct.includes('mp4') ? 'm4a' : 'mp3';
     return {
       status: 'success',
       platform: 'universal',
@@ -914,10 +882,14 @@ async function extractGeneric(rawUrl) {
   }
 
   if (ct.includes('text/html')) {
-    const html = await res.text();
-    const ogTitle = html.match(/property=["']og:title["'][^>]+content=["']([^"']+)["']/i)?.[1];
-    const ogVideo = html.match(/property=["']og:video(?::secure_url|:url)?["'][^>]+content=["']([^"']+)["']/i)?.[1];
-    const ogImg = html.match(/property=["']og:image(?::secure_url)?["'][^>]+content=["']([^"']+)["']/i)?.[1];
+    const html = (await readLimited(res, 4 * 1024 * 1024)).toString('utf8');
+    const ogTitle = extractMetaTag(html, 'og:title');
+    const mediaTag = (...names) => {
+      const address = names.map((name) => extractMetaTag(html, name)).find(Boolean);
+      return address ? validatePublicUrl(new URL(address, source).href) : '';
+    };
+    const ogVideo = mediaTag('og:video:secure_url', 'og:video:url', 'og:video');
+    const ogImg = mediaTag('og:image:secure_url', 'og:image:url', 'og:image');
     if (ogVideo) {
       return {
         status: 'success',
@@ -1031,7 +1003,7 @@ async function extractFacebook(rawUrl) {
     .replace(/^https?:\/\/(?:www\.)?fb\.com\b/i, 'https://www.facebook.com');
 
   const [navRes, botRes] = await Promise.allSettled([
-    fetch(normalizedUrl, {
+    safeFetch(normalizedUrl, {
       method: 'GET',
       headers: {
         'User-Agent': BROWSER_UA,
@@ -1043,7 +1015,7 @@ async function extractFacebook(rawUrl) {
       redirect: 'follow',
       signal: AbortSignal.timeout(10000),
     }).then(async (r) => ({ html: r.ok ? await r.text() : '', finalUrl: r.url || normalizedUrl })),
-    fetch(normalizedUrl, {
+    safeFetch(normalizedUrl, {
       method: 'GET',
       headers: { 'User-Agent': 'facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)' },
       redirect: 'follow',
@@ -1183,13 +1155,13 @@ async function extractFacebook(rawUrl) {
     if (cliptoFb) return cliptoFb;
   } else {
     const [waRes, dcRes] = await Promise.allSettled([
-      fetch(normalizedUrl, {
+      safeFetch(normalizedUrl, {
         method: 'GET',
         headers: { 'User-Agent': 'WhatsApp/2.23.20.0' },
         redirect: 'follow',
         signal: AbortSignal.timeout(8000),
       }).then((r) => (r.ok ? r.text() : '')),
-      fetch(normalizedUrl, {
+      safeFetch(normalizedUrl, {
         method: 'GET',
         headers: { 'User-Agent': 'Discordbot/2.0' },
         redirect: 'follow',
@@ -1229,7 +1201,7 @@ async function extractTwitter(rawUrl) {
   let match = targetUrl.match(/(?:x|twitter|fxtwitter|vxtwitter)\.com\/(?:[^/]+)\/status(?:es)?\/(\d+)/i);
 
   if (!match) {
-    const redirRes = await fetch(rawUrl, {
+    const redirRes = await safeFetch(rawUrl, {
       method: 'GET',
       headers: { 'User-Agent': BROWSER_UA },
       redirect: 'follow',
@@ -1530,7 +1502,7 @@ async function extractInstagram(rawUrl) {
 
   // Resolve /share/... or short redirect URLs
   if (!match && !profileUsername) {
-    const redirRes = await fetch(rawUrl, {
+    const redirRes = await safeFetch(rawUrl, {
       method: 'GET',
       headers: { 'User-Agent': BROWSER_UA },
       redirect: 'follow',
@@ -1597,7 +1569,7 @@ async function extractInstagram(rawUrl) {
   if (videoUrl) {
     // Resolve vxinstagram /offload/ 302 redirect to direct fbcdn.net MP4 if available
     if (videoUrl.includes('vxinstagram.com/offload/')) {
-      const headOrGet = await fetch(videoUrl, {
+      const headOrGet = await safeFetch(videoUrl, {
         method: 'GET',
         headers: { Range: 'bytes=0-1023' },
         redirect: 'manual',
@@ -1701,7 +1673,7 @@ async function performExtraction(rawUrl) {
 }
 
 function stripInternal(data) {
-  const clean = { ...data };
+  const clean = { ...data, success: true, serverProcessing: false };
   delete clean._internal;
   clean.mediaType = data.mediaType || data.type || 'video';
   clean.items = (data.items || data.photos || []).map((p, idx) => ({
@@ -1712,16 +1684,19 @@ function stripInternal(data) {
     filename: p.filename || `photo_${String(idx + 1).padStart(2, '0')}.${p.ext || 'jpg'}`,
     label: p.label || `Photo ${idx + 1}`,
   }));
+  clean.canDownloadAsZip = clean.items.length > 1;
   clean.formats = {
     video: (data.formats?.video || []).map(({ url, ua, format_id, filesize, default: isDef, ...rest }) => ({
       ...rest,
-      formatId: rest.formatId || format_id || rest.quality,
+      formatId: String(rest.formatId || format_id || rest.quality),
+      label: rest.label || rest.quality,
       filesizeApprox: rest.filesizeApprox ?? filesize ?? null,
       isDefault: Boolean(rest.isDefault ?? isDef),
     })),
     audio: (data.formats?.audio || []).map(({ url, ua, format_id, filesize, default: isDef, ...rest }) => ({
       ...rest,
-      formatId: rest.formatId || format_id || rest.ext,
+      formatId: String(rest.formatId || format_id || rest.ext),
+      label: rest.label || rest.quality,
       filesizeApprox: rest.filesizeApprox ?? filesize ?? null,
       isDefault: Boolean(rest.isDefault ?? isDef),
     })),
@@ -1730,17 +1705,72 @@ function stripInternal(data) {
   return clean;
 }
 
+const imageExtensions = {
+  'image/jpeg': 'jpg', 'image/png': 'png', 'image/gif': 'gif', 'image/webp': 'webp',
+  'image/avif': 'avif', 'image/bmp': 'bmp',
+};
+
+function contentType(response) {
+  return (response.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+}
+
+async function sendMedia(req, res, target, options) {
+  const { type, baseName, inline } = options;
+  const headers = { 'User-Agent': target.ua || BROWSER_UA, 'Accept-Encoding': 'identity' };
+  if (req.headers.range) headers.Range = req.headers.range;
+  let upstream = await openStream(target.url, headers);
+  if (type === 'audio' && upstream.status === 403 && !headers.Range && target.filesize) {
+    await upstream.body?.cancel();
+    upstream = await openStream(target.url, { ...headers, Range: 'bytes=0-' + (Number(target.filesize) - 1) });
+  }
+  const range = upstream.headers.get('content-range');
+  if (upstream.status === 416) {
+    await upstream.body?.cancel();
+    if (range) res.setHeader('Content-Range', range);
+    return res.status(416).end();
+  }
+  if (![200, 206].includes(upstream.status) || !upstream.body ||
+      /^(?:text\/|image\/(?!gif)|application\/(?:json|xml))/.test(contentType(upstream)) ||
+      upstream.headers.get('content-length') === '0' ||
+      (upstream.status === 206 && !range)) {
+    await upstream.body?.cancel();
+    return res.status(502).json({ detail: 'Media source returned an invalid stream. Try another quality.' });
+  }
+  const ext = target.ext || (type === 'video' ? 'mp4' : 'm4a');
+  const mime = { gif: 'image/gif', mp3: 'audio/mpeg', m4a: 'audio/mp4', wav: 'audio/wav', ogg: 'audio/ogg' }[ext]
+    || type + '/' + ext;
+  res.status(upstream.status);
+  setDownloadHeaders(res, baseName + '.' + ext, mime, inline);
+  const length = upstream.headers.get('content-length');
+  if (length && !upstream.headers.get('content-encoding')) res.setHeader('Content-Length', length);
+  if (range) res.setHeader('Content-Range', range);
+  if (range || upstream.headers.get('accept-ranges') === 'bytes') res.setHeader('Accept-Ranges', 'bytes');
+  return pipeResponse(upstream, res);
+}
+
 async function handleDownload(req, res, searchParams) {
   const rawUrl = searchParams.get('url');
-  const mediaType = (searchParams.get('media_type') || searchParams.get('mediaType') || 'video').toLowerCase();
+  let mediaType = (searchParams.get('media_type') || searchParams.get('mediaType') || 'video').toLowerCase();
   const formatId = searchParams.get('format_id') || searchParams.get('formatId') || '';
-  const itemIndex = Number(searchParams.get('item_index') || searchParams.get('itemIndex') || 0);
+  const itemIndex = Number(searchParams.get('item_index') || searchParams.get('itemIndex') || searchParams.get('photoIndex') || 0);
   const subLang = searchParams.get('subtitle_lang') || searchParams.get('subtitleLang') || '';
   const subExt = (searchParams.get('subtitle_ext') || searchParams.get('subtitleExt') || 'srt').toLowerCase();
   const inline = searchParams.get('inline') === '1';
 
+  if (!['audio', 'video', 'thumbnail', 'photo', 'subtitles'].includes(mediaType)) {
+    return res.status(422).json({ detail: 'Unsupported media type.' });
+  }
+  if (!Number.isInteger(itemIndex) || itemIndex < 0) {
+    return res.status(422).json({ detail: 'Invalid photo index.' });
+  }
+  if (searchParams.get('trimStart') || searchParams.get('trimEnd')) {
+    return res.status(422).json({ detail: 'Use the browser trimmer for this server.' });
+  }
   const info = await performExtraction(rawUrl);
   const baseName = sanitizeFilename(info.title, 'downhere_Media');
+  if (mediaType === 'video' && !info.formats?.video?.length && ['hd', 'auto'].includes(formatId)) {
+    mediaType = 'photo';
+  }
 
   // 1. Subtitles download
   if (mediaType === 'subtitles') {
@@ -1748,18 +1778,24 @@ async function handleDownload(req, res, searchParams) {
     if (subs.length === 0) {
       return res.status(404).json({ detail: 'No subtitles available for this link.' });
     }
-    const track = (subLang ? subs.find((s) => s.lang === subLang) : null) || subs[0];
+    const track = subLang ? subs.find((s) => s.lang === subLang) : subs[0];
+    if (!track) return res.status(404).json({ detail: 'Subtitle language not available.' });
     const fmt = subExt === 'vtt' ? 'vtt' : 'srt';
     const subUrl = new URL(track.url);
     subUrl.searchParams.set('fmt', fmt);
 
     const subRes = await safeFetch(subUrl.toString(), { headers: { 'User-Agent': BROWSER_UA }, signal: AbortSignal.timeout(10000) });
-    if (!subRes.ok) {
-      return res.status(502).json({ detail: `Failed to fetch subtitles (HTTP ${subRes.status}).` });
+    if (!subRes.ok || contentType(subRes) === 'text/html') {
+      await subRes.body?.cancel();
+      return res.status(502).json({ detail: 'Unable to retrieve the subtitle track.' });
     }
-    let bodyText = await subRes.text();
+    let bodyText = (await readLimited(subRes, 4 * 1024 * 1024)).toString('utf8');
     if (bodyText.trimStart().startsWith('<?xml') || bodyText.includes('<timedtext')) {
       bodyText = timedTextXmlToSrt(bodyText);
+    }
+    if (!bodyText.trim()) return res.status(502).json({ detail: 'The subtitle track is empty.' });
+    if (fmt === 'vtt' && !bodyText.trimStart().startsWith('WEBVTT')) {
+      bodyText = 'WEBVTT\n\n' + bodyText.replace(/(\d+:\d+:\d+),(\d{3})/g, '$1.$2');
     }
     setDownloadHeaders(res, `${baseName}_${track.lang}.${fmt}`, 'text/plain; charset=utf-8', inline);
     return res.status(200).send(bodyText);
@@ -1772,7 +1808,7 @@ async function handleDownload(req, res, searchParams) {
     if (mediaType === 'thumbnail') {
       imgUrl = info.thumbnail || photoList[0]?.url || '';
     } else {
-      imgUrl = photoList[itemIndex]?.url || info.thumbnail || '';
+      imgUrl = photoList[itemIndex]?.url || (itemIndex === 0 && !photoList.length ? info.thumbnail : '');
     }
     if (!imgUrl) {
       return res.status(404).json({ detail: 'No downloadable image or thumbnail found.' });
@@ -1780,143 +1816,42 @@ async function handleDownload(req, res, searchParams) {
 
     let imgRes = await safeFetch(imgUrl, { headers: { 'User-Agent': BROWSER_UA }, signal: AbortSignal.timeout(12000) });
     if (!imgRes.ok && info._internal?.fallbackThumbnail && imgUrl !== info._internal.fallbackThumbnail) {
+      await imgRes.body?.cancel();
       imgRes = await safeFetch(info._internal.fallbackThumbnail, {
         headers: { 'User-Agent': BROWSER_UA },
         signal: AbortSignal.timeout(12000),
       });
     }
     if (!imgRes.ok) {
+      await imgRes.body?.cancel();
       return res.status(502).json({ detail: `Failed to download image (HTTP ${imgRes.status}).` });
     }
 
-    const ct = (imgRes.headers.get('content-type') || 'image/jpeg').split(';')[0].trim().toLowerCase();
-    const ext =
-      ct === 'image/png'
-        ? 'png'
-        : ct === 'image/gif'
-          ? 'gif'
-          : ct === 'image/webp'
-            ? 'webp'
-            : 'jpg';
-    const suffix = mediaType === 'thumbnail' ? '_thumbnail' : itemIndex > 0 ? `_${itemIndex + 1}` : '';
-    const buf = Buffer.from(await imgRes.arrayBuffer());
-    setDownloadHeaders(res, `${baseName}${suffix}.${ext}`, ct.startsWith('image/') ? ct : 'image/jpeg', inline);
+    const ct = contentType(imgRes);
+    const ext = imageExtensions[ct];
+    if (!ext) {
+      await imgRes.body?.cancel();
+      return res.status(502).json({ detail: 'Source did not return a supported image.' });
+    }
+    const suffix = mediaType === 'thumbnail' ? '_thumbnail' : itemIndex > 0 ? '_' + (itemIndex + 1) : '';
+    const buf = await readLimited(imgRes, MAX_ZIP_ITEM_BYTES);
+    setDownloadHeaders(res, baseName + suffix + '.' + ext, ct, inline);
     res.setHeader('Content-Length', String(buf.length));
     return res.status(200).send(buf);
   }
 
-  // 3. Audio download
-  if (mediaType === 'audio') {
-    const audios = info.formats?.audio || [];
-    const target =
-      (formatId ? audios.find((a) => a.format_id === formatId || a.ext === formatId) : null) ||
-      audios.find((a) => a.default) ||
-      audios[0];
-    if (!target?.url) {
-      return res.status(404).json({ detail: 'No audio stream available for this link.' });
-    }
-    const headers = { 'User-Agent': target.ua || BROWSER_UA };
-    if (req.headers.range) headers.Range = req.headers.range;
-
-    const acAud = new AbortController();
-    const audTimer = setTimeout(() => acAud.abort(), 15000);
-    let up;
-    try {
-      up = await safeFetch(target.url, { headers, signal: acAud.signal });
-    } finally {
-      clearTimeout(audTimer);
-    }
-    if (up.status === 403 && !req.headers.range && target.filesize) {
-      const acAudFb = new AbortController();
-      const audFbTimer = setTimeout(() => acAudFb.abort(), 15000);
-      try {
-        up = await safeFetch(target.url, {
-          headers: { ...headers, Range: `bytes=0-${Number(target.filesize) - 1}` },
-          signal: acAudFb.signal,
-        });
-      } finally {
-        clearTimeout(audFbTimer);
-      }
-    }
-    if (!up.ok && up.status !== 206) {
-      return res.status(502).json({ detail: `Upstream audio returned HTTP ${up.status}.` });
-    }
-    const ext = target.ext || 'm4a';
-    const mime = ext === 'mp3' ? 'audio/mpeg' : ext === 'webm' ? 'audio/webm' : 'audio/mp4';
-    res.status(req.headers.range ? up.status : 200);
-    setDownloadHeaders(res, `${baseName}.${ext}`, mime, inline || Boolean(req.headers.range));
-    if (up.headers.get('content-length')) res.setHeader('Content-Length', up.headers.get('content-length'));
-    if (req.headers.range && up.headers.get('content-range')) {
-      res.setHeader('Content-Range', up.headers.get('content-range'));
-    }
-    res.setHeader('Accept-Ranges', 'bytes');
-
-    return Readable.fromWeb(up.body).pipe(res);
+  const formats = info.formats?.[mediaType] || [];
+  const chosen = formats.find((f) => f.format_id === formatId ||
+    (mediaType === 'video' ? f.quality === formatId : f.ext === formatId));
+  const auto = !formatId || ['auto', 'hd', 'best'].includes(formatId);
+  let target = chosen || (auto && (formats.find((f) => f.default) || formats[0]));
+  if (mediaType === 'video' && formatId === 'auto') {
+    target = formats.find((f) => f.muxed === true) || target;
   }
-
-  // 4. Video (or GIF) download — auto-fallback to photo if link has only images (e.g. Apple Shortcut)
-  const videos = info.formats?.video || [];
-  if (videos.length === 0 && (formatId === 'auto' || formatId === 'hd')) {
-    const photoList = info.photos?.length ? info.photos : info.items || [];
-    const autoImgUrl = photoList[itemIndex]?.url || info.thumbnail || '';
-    if (autoImgUrl) {
-      const imgRes = await safeFetch(autoImgUrl, { headers: { 'User-Agent': BROWSER_UA }, signal: AbortSignal.timeout(12000) });
-      if (imgRes.ok) {
-        const ct = (imgRes.headers.get('content-type') || 'image/jpeg').split(';')[0].trim().toLowerCase();
-        const ext = ct === 'image/png' ? 'png' : ct === 'image/gif' ? 'gif' : ct === 'image/webp' ? 'webp' : 'jpg';
-        const buf = Buffer.from(await imgRes.arrayBuffer());
-        setDownloadHeaders(res, `${baseName}.${ext}`, ct.startsWith('image/') ? ct : 'image/jpeg', inline);
-        res.setHeader('Content-Length', String(buf.length));
-        return res.status(200).send(buf);
-      }
-    }
-  }
-  let target =
-    (formatId ? videos.find((v) => v.format_id === formatId || v.quality === formatId) : null) ||
-    videos.find((v) => v.default) ||
-    videos[0];
   if (!target?.url) {
-    return res.status(404).json({ detail: 'No video stream available for this link.' });
+    return res.status(404).json({ detail: 'Requested media format is unavailable.' });
   }
-
-  const headers = { 'User-Agent': target.ua || BROWSER_UA };
-  if (req.headers.range) headers.Range = req.headers.range;
-
-  const ac = new AbortController();
-  const connectTimer = setTimeout(() => ac.abort(), 15000);
-  let up;
-  try {
-    up = await safeFetch(target.url, { headers, signal: ac.signal });
-  } finally {
-    clearTimeout(connectTimer);
-  }
-  if (!up.ok && up.status !== 206 && info._internal?.progressiveFallback?.url) {
-    const fb = info._internal.progressiveFallback;
-    const fbHeaders = { 'User-Agent': fb.ua || ANDROID_UA };
-    if (req.headers.range) fbHeaders.Range = req.headers.range;
-    const acFb = new AbortController();
-    const fbTimer = setTimeout(() => acFb.abort(), 15000);
-    try {
-      up = await safeFetch(fb.url, { headers: fbHeaders, signal: acFb.signal });
-    } finally {
-      clearTimeout(fbTimer);
-    }
-    target = { ...target, ext: fb.ext || 'mp4' };
-  }
-
-  if (!up.ok && up.status !== 206) {
-    return res.status(502).json({ detail: `Upstream video returned HTTP ${up.status}.` });
-  }
-
-  const ext = target.ext || 'mp4';
-  const mime = ext === 'gif' ? 'image/gif' : ext === 'webm' ? 'video/webm' : 'video/mp4';
-  res.status(up.status);
-  setDownloadHeaders(res, `${baseName}.${ext}`, mime, inline || Boolean(req.headers.range));
-  if (up.headers.get('content-length')) res.setHeader('Content-Length', up.headers.get('content-length'));
-  if (up.headers.get('content-range')) res.setHeader('Content-Range', up.headers.get('content-range'));
-  res.setHeader('Accept-Ranges', 'bytes');
-
-  return Readable.fromWeb(up.body).pipe(res);
+  return sendMedia(req, res, target, { type: mediaType, baseName, inline });
 }
 
 async function handleZipDownload(req, res, searchParams, bodyObj) {
@@ -1937,7 +1872,10 @@ async function handleZipDownload(req, res, searchParams, bodyObj) {
     const rawUrl = searchParams.get('url');
     const info = await performExtraction(rawUrl);
     albumTitle = info.title || albumTitle;
-    photos = (info.items || info.photos || []).slice(0, MAX_ZIP_ITEMS);
+    photos = info.items || info.photos || [];
+    if (photos.length > MAX_ZIP_ITEMS) {
+      return res.status(422).json({ detail: 'Select at most ' + MAX_ZIP_ITEMS + ' photos.' });
+    }
   }
 
   if (photos.length === 0) {
@@ -1950,17 +1888,18 @@ async function handleZipDownload(req, res, searchParams, bodyObj) {
   for (let i = 0; i < photos.length; i++) {
     const p = photos[i];
     const r = await safeFetch(p.url, { headers: { 'User-Agent': BROWSER_UA }, signal: AbortSignal.timeout(12000) }).catch(() => null);
-    if (!r || !r.ok) continue;
-    const contentLen = Number(r.headers.get('content-length') || 0);
-    if (contentLen > MAX_ZIP_ITEM_BYTES) continue;
-    const ct = (r.headers.get('content-type') || 'image/jpeg').split(';')[0].trim().toLowerCase();
-    const detectedExt =
-      ct === 'image/png' ? 'png' : ct === 'image/gif' ? 'gif' : ct === 'image/webp' ? 'webp' : p.ext || 'jpg';
-    const rawEntryName = p.filename
-      ? sanitizeFilename(p.filename.replace(/\.[^.]+$/, ''), `photo_${i + 1}`) + `.${detectedExt}`
-      : `${baseName}_${i + 1}.${detectedExt}`;
-    const buf = Buffer.from(await r.arrayBuffer());
-    if (buf.length > MAX_ZIP_ITEM_BYTES || totalZipBytes + buf.length > MAX_ZIP_TOTAL_BYTES) break;
+    const ext = r && imageExtensions[contentType(r)];
+    if (!r?.ok || !ext) {
+      await r?.body?.cancel();
+      return res.status(502).json({ detail: 'Failed to retrieve all selected images.' });
+    }
+    const stem = sanitizeFilename(String(p.filename || '').replace(/\.[^.]+$/, ''), baseName + '_' + (i + 1));
+    let rawEntryName = stem + '.' + ext;
+    let counter = 1;
+    while (entries.some((entry) => entry.name.toLowerCase() === rawEntryName.toLowerCase())) {
+      rawEntryName = stem + '_' + (++counter) + '.' + ext;
+    }
+    const buf = await readLimited(r, Math.min(MAX_ZIP_ITEM_BYTES, MAX_ZIP_TOTAL_BYTES - totalZipBytes));
     totalZipBytes += buf.length;
     entries.push({ name: rawEntryName, data: buf });
   }
@@ -1974,13 +1913,11 @@ async function handleZipDownload(req, res, searchParams, bodyObj) {
 }
 
 async function parseJsonBody(req) {
-  if (req.body && typeof req.body === 'object') return req.body;
-  if (typeof req.body === 'string') {
-    try {
-      return JSON.parse(req.body);
-    } catch {
-      return {};
-    }
+  if (req.body != null) {
+    const raw = typeof req.body === 'string' || Buffer.isBuffer(req.body)
+      ? req.body.toString() : JSON.stringify(req.body);
+    if (Buffer.byteLength(raw) > MAX_JSON_BYTES) throw new Error('Request payload too large.');
+    return JSON.parse(raw);
   }
   const chunks = [];
   let total = 0;
@@ -1991,12 +1928,7 @@ async function parseJsonBody(req) {
     }
     chunks.push(c);
   }
-  if (chunks.length === 0) return {};
-  try {
-    return JSON.parse(Buffer.concat(chunks).toString('utf8'));
-  } catch {
-    return {};
-  }
+  return chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
 }
 
 async function tryForwardToBackend(req, res, url, rawBodyObj) {
@@ -2004,6 +1936,7 @@ async function tryForwardToBackend(req, res, url, rawBodyObj) {
   if (!backendBase) return false;
 
   const targetUrl = `${backendBase}${url.pathname}${url.search}`;
+  if (new URL(targetUrl).origin === url.origin) throw new Error('Invalid backend origin.');
   const forwardHeaders = {};
   for (const key of ['content-type', 'accept', 'range', 'user-agent']) {
     if (req.headers[key]) forwardHeaders[key] = req.headers[key];
@@ -2011,33 +1944,32 @@ async function tryForwardToBackend(req, res, url, rawBodyObj) {
   const init = {
     method: req.method,
     headers: forwardHeaders,
-    redirect: 'follow',
-    signal: AbortSignal.timeout(5000),
+    redirect: 'error',
   };
   if (req.method !== 'GET' && req.method !== 'HEAD' && rawBodyObj) {
     init.body = JSON.stringify(rawBodyObj);
     init.headers['content-type'] = 'application/json';
   }
 
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 50000);
+  let upstream;
   try {
-    const upstream = await fetch(targetUrl, init);
-    if (upstream.status >= 500) return false;
-    res.status(upstream.status);
-    upstream.headers.forEach((value, key) => {
-      const lower = key.toLowerCase();
-      if (!['content-encoding', 'transfer-encoding', 'connection'].includes(lower)) {
-        res.setHeader(key, value);
-      }
-    });
-    if (upstream.body) {
-      Readable.fromWeb(upstream.body).pipe(res);
-    } else {
-      res.end();
-    }
-    return true;
+    upstream = await fetch(targetUrl, { ...init, signal: controller.signal });
   } catch {
-    return false;
+    res.status(502).json({ detail: 'Unable to reach the configured backend.' });
+    return true;
+  } finally {
+    clearTimeout(timer);
   }
+  res.status(upstream.status);
+  upstream.headers.forEach((value, key) => {
+    if (['content-encoding', 'transfer-encoding', 'connection'].includes(key)) return;
+    if (key === 'content-length' && upstream.headers.has('content-encoding')) return;
+    res.setHeader(key, value);
+  });
+  await pipeResponse(upstream, res);
+  return true;
 }
 
 export default async function handler(req, res) {
@@ -2048,24 +1980,21 @@ export default async function handler(req, res) {
 
   const url = new URL(req.url, `https://${req.headers.host || 'downme.vercel.app'}`);
   const path = url.pathname;
-  const bodyObj = req.method !== 'GET' && req.method !== 'HEAD' ? await parseJsonBody(req) : null;
-
-  // Optional custom backend if explicitly configured via env var and healthy
-  if (await tryForwardToBackend(req, res, url, bodyObj)) {
-    return;
-  }
-
   try {
+    const bodyObj = req.method !== 'GET' && req.method !== 'HEAD' ? await parseJsonBody(req) : null;
+
+    if (path === '/api/system/update') {
+      return res.status(403).json({ detail: 'Run updates on the local server.' });
+    }
+    if (!['/api/health', '/api/status'].includes(path) && !checkRateLimit(req, res)) return;
+    if (await tryForwardToBackend(req, res, url, bodyObj)) return;
+
     if (path === '/api/health' || path === '/api/status') {
       return res.status(200).json({
         status: 'healthy',
         service: 'downhere',
         mode: 'vercel-cloud',
       });
-    }
-
-    if (!checkRateLimit(req, res)) {
-      return;
     }
 
     if (path === '/api/extract') {
@@ -2087,6 +2016,18 @@ export default async function handler(req, res) {
 
     return res.status(404).json({ detail: `Endpoint not found: ${path}` });
   } catch (err) {
+    if (res.headersSent || res.destroyed) {
+      if (!res.destroyed) res.destroy(err);
+      return;
+    }
+    if (err instanceof SyntaxError) return res.status(400).json({ detail: 'Invalid JSON response or request.' });
+    if (err.message === 'Request payload too large.') return res.status(413).json({ detail: err.message });
+    if (err.name === 'TimeoutError' || err.name === 'AbortError') {
+      return res.status(504).json({ detail: 'Media source timed out. Please retry.' });
+    }
+    if (err.message === 'fetch failed') {
+      return res.status(502).json({ detail: 'Unable to connect to the source. Please retry.' });
+    }
     const msg = err?.message || 'Unexpected cloud extraction error.';
     const status = /invalid url|only http|public domain|not permitted|required/i.test(msg) ? 422 : 400;
     return res.status(status).json({ detail: msg });

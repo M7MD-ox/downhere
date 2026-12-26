@@ -2,15 +2,16 @@
 
 Supports 1,800+ platforms supported by yt-dlp (Instagram, Twitter/X, Vimeo,
 SoundCloud, Reddit, Twitch, Dailymotion, Threads, etc.) as well as direct
-media/file URLs (.mp4, .mp3, .jpg, .png, .gif, .webp, .pdf, .zip).
+media/file URLs (.mp4, .mp3, .jpg, .png, .gif, .webp).
 """
 
 from __future__ import annotations
 
 import asyncio
 import re
-from typing import Any, Dict, List, Optional
-from urllib.parse import urlparse
+from typing import Any
+from urllib.parse import unquote, urlparse
+
 import httpx
 import yt_dlp
 
@@ -19,22 +20,11 @@ from server.extractors.base import (
     AudioFormat,
     BaseExtractor,
     ExtractionResponse,
-    StreamTarget,
     Subtitle,
     VideoFormat,
     build_real_video_formats,
 )
-from server.services.zip_service import validate_url_ssrf
-
-TARGET_RESOLUTIONS = [
-    (2160, "4k", "4K Ultra HD"),
-    (1440, "1440p", "1440p Quad HD"),
-    (1080, "1080p", "1080p Full HD"),
-    (720, "720p", "720p HD"),
-    (480, "480p", "480p SD"),
-    (360, "360p", "360p"),
-    (240, "240p", "240p"),
-]
+from server.utils.remote import IMAGE_TYPES, media_client
 
 HTTP_URL_RE = re.compile(r"^https?://[^\s/$.?#].[^\s]*$", re.IGNORECASE)
 
@@ -83,30 +73,34 @@ class UniversalExtractor(BaseExtractor):
         host = (urlparse(url).hostname or "web").replace("www.", "")
         return host.split(".")[0] or "web"
 
-    async def _probe_direct_media(self, url: str) -> Optional[ExtractionResponse]:
-        """Fallback probe for direct media/file links (MP4, MP3, JPG, PNG, GIF, PDF, ZIP)."""
+    async def _probe_direct_media(self, url: str) -> ExtractionResponse | None:
+        """Inspect the source headers without loading an entire media file."""
         try:
-            async with httpx.AsyncClient(
+            async with media_client(
                 follow_redirects=True,
                 timeout=10.0,
                 headers={"User-Agent": "Mozilla/5.0"},
             ) as client:
                 resp = await client.head(url)
+                if resp.status_code in (403, 405, 501):
+                    async with client.stream("GET", url) as probe:
+                        resp = probe
                 if resp.status_code >= 400:
                     return None
                 ctype = (resp.headers.get("content-type") or "").lower()
                 clen_raw = resp.headers.get("content-length")
                 clen = int(clen_raw) if clen_raw and clen_raw.isdigit() else None
-        except Exception:
+        except httpx.HTTPError:
             return None
 
         parsed = urlparse(url)
-        path_name = parsed.path.rstrip("/").split("/")[-1] or "media_file"
+        path_name = unquote(parsed.path.rstrip("/").split("/")[-1]) or "media_file"
         ext = path_name.split(".")[-1].lower() if "." in path_name else ""
         host = (parsed.hostname or "web").replace("www.", "")
+        title = path_name.rsplit(".", 1)[0] or host
 
         if ctype.startswith("video/"):
-            ext = ext or ctype.split("/")[-1].split(";")[0]
+            ext = {"video/mp4": "mp4", "video/webm": "webm"}.get(ctype.split(";")[0], ext or "mp4")
             vf = VideoFormat(
                 formatId="original",
                 label=f"Original Video ({ext.upper()})",
@@ -119,7 +113,7 @@ class UniversalExtractor(BaseExtractor):
                 success=True,
                 platform=host.split(".")[0] or "web",
                 id=path_name,
-                title=path_name,
+                title=title,
                 author=host,
                 previewUrl=url,
                 mediaType="video",
@@ -128,7 +122,7 @@ class UniversalExtractor(BaseExtractor):
             )
 
         if ctype.startswith("audio/"):
-            ext = ext or "mp3"
+            ext = {"audio/mpeg": "mp3", "audio/mp4": "m4a", "audio/ogg": "ogg", "audio/wav": "wav"}.get(ctype.split(";")[0], ext or "mp3")
             af = AudioFormat(
                 formatId="original",
                 label=f"Original Audio ({ext.upper()})",
@@ -141,7 +135,7 @@ class UniversalExtractor(BaseExtractor):
                 success=True,
                 platform=host.split(".")[0] or "web",
                 id=path_name,
-                title=path_name,
+                title=title,
                 author=host,
                 mediaType="audio",
                 formats={"video": [], "audio": [af]},
@@ -149,14 +143,14 @@ class UniversalExtractor(BaseExtractor):
             )
 
         if ctype.startswith("image/"):
-            ext = ext or ctype.split("/")[-1].split(";")[0]
-            if ext == "jpeg":
-                ext = "jpg"
+            ext = IMAGE_TYPES.get(ctype.split(";")[0].strip())
+            if not ext:
+                raise ValueError("Unsupported image format")
             return ExtractionResponse(
                 success=True,
                 platform=host.split(".")[0] or "web",
                 id=path_name,
-                title=path_name,
+                title=title,
                 author=host,
                 thumbnail=url,
                 mediaType="photo",
@@ -168,21 +162,24 @@ class UniversalExtractor(BaseExtractor):
 
     async def extract(self, url: str) -> ExtractionResponse:
         clean_url = url.strip()
-        validate_url_ssrf(clean_url)
+
+        if urlparse(clean_url).path.lower().endswith((".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif", ".mp4", ".mp3", ".m4a", ".webm", ".wav", ".ogg")):
+            direct = await self._probe_direct_media(clean_url)
+            if direct:
+                return direct
 
         info: dict[str, Any] = {}
-        yt_error: Optional[Exception] = None
+        yt_error: Exception | None = None
         try:
             info = await asyncio.to_thread(self._extract_sync, clean_url)
-        except Exception as exc:
+        except yt_dlp.utils.DownloadError as exc:
             yt_error = exc
 
         if not info:
             direct = await self._probe_direct_media(clean_url)
             if direct:
                 return direct
-            msg = str(yt_error) if yt_error else "No media found at URL."
-            raise ValueError(f"Could not extract media from URL: {msg}")
+            raise ValueError("No downloadable media found at this URL.") from yt_error
 
         # If yt-dlp returned a playlist/carousel wrapper, unwrap first item
         if info.get("_type") == "playlist" and info.get("entries"):
@@ -231,12 +228,12 @@ class UniversalExtractor(BaseExtractor):
         best_audio = None
         audio_candidates = [
             f for f in all_formats
-            if f.get("acodec") != "none" and (f.get("vcodec") == "none" or not f.get("vcodec"))
+            if f.get("url") and f.get("acodec") != "none" and (f.get("vcodec") == "none" or not f.get("vcodec"))
         ]
         if audio_candidates:
             best_audio = max(audio_candidates, key=lambda f: (f.get("abr") or 0))
         elif all_formats:
-            with_audio = [f for f in all_formats if f.get("acodec") != "none"]
+            with_audio = [f for f in all_formats if f.get("url") and f.get("acodec") != "none"]
             if with_audio:
                 best_audio = max(with_audio, key=lambda f: (f.get("abr") or 0))
 
@@ -254,6 +251,7 @@ class UniversalExtractor(BaseExtractor):
                     label="Original Quality (MP4)",
                     ext="mp4",
                     isDefault=True,
+                    progressive=info.get("ext") == "mp4" and info.get("protocol", "https") in ("http", "https"),
                     rawVideoUrl=direct_url,
                 )
             )
@@ -262,7 +260,7 @@ class UniversalExtractor(BaseExtractor):
         audio_source_url = (best_audio.get("url") if best_audio else None) or (
             direct_url if not video_formats else None
         )
-        audio_formats: List[AudioFormat] = []
+        audio_formats: list[AudioFormat] = []
         if audio_source_url or video_formats:
             fallback_src = audio_source_url or (video_formats[0].rawVideoUrl if video_formats else None)
             audio_formats = [
@@ -293,7 +291,7 @@ class UniversalExtractor(BaseExtractor):
             ]
 
         # Subtitles
-        subtitles_list: List[Subtitle] = []
+        subtitles_list: list[Subtitle] = []
         raw_subs = info.get("subtitles") or {}
         for lang_code, formats in raw_subs.items():
             if not isinstance(formats, list):
@@ -348,87 +346,4 @@ class UniversalExtractor(BaseExtractor):
             items=None,
             canDownloadAsZip=False,
             directStreams=direct_streams,
-        )
-
-    async def get_stream_target(
-        self,
-        url: str,
-        format_id: str,
-        media_type: str,
-    ) -> StreamTarget:
-        extract_res = await self.extract(url)
-
-        if extract_res.mediaType == "photo" and extract_res.directStreams.get("direct_photo_url"):
-            return StreamTarget(
-                mediaType="photo",
-                title=extract_res.title,
-                author=extract_res.author,
-                directUrl=extract_res.directStreams["direct_photo_url"],
-                ext=extract_res.directStreams.get("photo_ext", "jpg"),
-            )
-
-        if media_type in ("photo", "thumbnail") or format_id in ("thumbnail", "photo", "original", "orig"):
-            return StreamTarget(
-                mediaType="photo",
-                title=extract_res.title,
-                author=extract_res.author,
-                directUrl=extract_res.thumbnail,
-                ext="jpg",
-            )
-
-        if media_type == "subtitles":
-            subs = extract_res.subtitles or []
-            matched = next((s for s in subs if s.lang == format_id), subs[0] if subs else None)
-            if not matched or not matched.url:
-                raise ValueError(f"Subtitle language '{format_id}' not found")
-            return StreamTarget(
-                mediaType="subtitles",
-                title=extract_res.title,
-                author=extract_res.author,
-                directUrl=matched.url,
-                ext=matched.ext or "srt",
-            )
-
-        best_audio_url = extract_res.directStreams.get("best_audio_url")
-
-        if media_type == "audio":
-            bitrate = 320
-            ext = "mp3"
-            if "192" in format_id:
-                bitrate = 192
-            elif "m4a" in format_id or "aac" in format_id:
-                ext = "m4a"
-                bitrate = 160
-
-            return StreamTarget(
-                mediaType="audio",
-                title=extract_res.title,
-                author=extract_res.author,
-                thumbnailUrl=extract_res.thumbnail,
-                audioUrl=best_audio_url,
-                ext=ext,
-                needsTranscode=True,
-                targetBitrate=bitrate,
-            )
-
-        video_info = extract_res.directStreams.get(format_id)
-        if not video_info:
-            vf_list = extract_res.formats.get("video") or []
-            if vf_list:
-                format_id = vf_list[0].formatId
-                video_info = extract_res.directStreams.get(format_id)
-
-        v_url = video_info.get("video_url") if video_info else None
-        a_url = video_info.get("audio_url") if video_info else None
-
-        return StreamTarget(
-            mediaType="video",
-            title=extract_res.title,
-            author=extract_res.author,
-            thumbnailUrl=extract_res.thumbnail,
-            videoUrl=v_url,
-            audioUrl=a_url,
-            ext="mp4",
-            isDashMerge=bool(v_url and a_url and v_url != a_url),
-            directUrl=v_url if not a_url or v_url == a_url else None,
         )

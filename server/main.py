@@ -11,17 +11,28 @@ Handles:
 
 from __future__ import annotations
 
-import io
+import asyncio
 import logging
 import mimetypes
-import os
+import re
 from pathlib import Path
-from typing import Optional
+
 import httpx
-from fastapi import FastAPI, HTTPException, Query, Request, status
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
-from pydantic import BaseModel
+from fastapi.responses import FileResponse, JSONResponse, Response
+from pydantic import BaseModel, Field
+from yt_dlp.utils import DownloadError
+
+from server.config import settings
+from server.extractors import get_extractor
+from server.extractors.base import ExtractionResponse
+from server.services.download import download_response
+from server.services.health_service import health_service
+from server.services.updater_service import updater_service
+from server.services.zip_service import ZipAlbumRequest, zip_service
+from server.utils.remote import MAX_URL_LENGTH
+from server.utils.sanitizer import build_content_disposition, sanitize_filename
 
 # Explicitly register modern web & font MIME types in Python registry
 mimetypes.add_type("font/otf", ".otf")
@@ -65,22 +76,12 @@ def create_static_file_response(path: Path) -> FileResponse:
         headers["Cache-Control"] = "no-cache"
     return FileResponse(path, media_type=media_type, headers=headers if headers else None)
 
-from server.config import settings, system_paths
-from server.extractors import get_extractor
-from server.extractors.base import ExtractionResponse
-from server.services.ffmpeg import ffmpeg_service
-from server.services.health_service import health_service
-from server.services.updater_service import updater_service
-from server.services.zip_service import ZipAlbumRequest, validate_url_ssrf, zip_service
-from server.utils.sanitizer import build_content_disposition, sanitize_filename
-
 
 # Logging setup
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
-logger = logging.getLogger("downme.main")
 
 app = FastAPI(
     title="DownMe Media Extraction API",
@@ -92,7 +93,7 @@ app = FastAPI(
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=True,
+    expose_headers=["Content-Disposition", "Content-Length", "Content-Range"],
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -100,358 +101,97 @@ app.add_middleware(
 
 # Request schemas
 class ExtractRequest(BaseModel):
-    url: str
+    url: str = Field(max_length=MAX_URL_LENGTH)
 
 
 def parse_trim_timestamp(val: str) -> float:
-    """Parse and validate trimmer timestamp (HH:MM:SS, MM:SS, or seconds).
-
-    Rejects negative, non-numeric, or malformed time ranges with ValueError.
-    """
-    if not val or not isinstance(val, str):
-        raise ValueError("Timestamp string cannot be empty")
-
-    s = val.strip()
-    if not s:
-        raise ValueError("Timestamp string cannot be empty")
-
-    # Reject negative signs or command injection attempts
-    if "-" in s:
-        raise ValueError(f"Negative or invalid timestamp not allowed: {val}")
-
-    if ":" in s:
-        parts = s.split(":")
-        if len(parts) not in (2, 3):
-            raise ValueError(f"Malformed timecode: {val}")
-        try:
-            num_parts = [float(p) for p in parts]
-        except ValueError as e:
-            raise ValueError(f"Non-numeric component in timecode: {val}") from e
-
-        if any(p < 0 for p in num_parts):
-            raise ValueError(f"Negative component in timecode: {val}")
-
-        if len(num_parts) == 2:
-            mins, secs = num_parts
-            return mins * 60.0 + secs
-        else:
-            hrs, mins, secs = num_parts
-            return hrs * 3600.0 + mins * 60.0 + secs
-    else:
-        try:
-            secs = float(s)
-        except ValueError as e:
-            raise ValueError(f"Non-numeric timestamp: {val}") from e
-
-        if secs < 0:
-            raise ValueError(f"Negative timestamp not allowed: {val}")
-        return secs
+    """Accept seconds, MM:SS or HH:MM:SS, with optional fractional seconds."""
+    parts = val.strip().split(":")
+    if not re.fullmatch(r"(?:[0-9]{1,8}:){0,2}[0-9]{1,8}(?:\.[0-9]{1,6})?", val.strip()):
+        raise ValueError("Invalid trim time. Use seconds, MM:SS or HH:MM:SS.")
+    if any(float(part) >= 60 for part in parts[1:]):
+        raise ValueError("Invalid minute or second in timecode")
+    return sum(float(part) * 60 ** index for index, part in enumerate(reversed(parts)))
 
 
-# API Routes
+def _trim_options(start, end):
+    try:
+        start_sec = parse_trim_timestamp(start) if start and start.strip() else None
+        end_sec = parse_trim_timestamp(end) if end and end.strip() else None
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if end_sec is not None and end_sec <= (start_sec or 0):
+        raise HTTPException(400, "trimEnd must be greater than trimStart")
+    return {
+        "trim_start": f"{start_sec:.6f}" if start_sec else None,
+        "trim_end": f"{end_sec:.6f}" if end_sec is not None else None,
+    }
+
+
+async def _resolve_media(url, *selection):
+    clean_url = url.strip()
+    if not clean_url or "\x00" in url:
+        raise HTTPException(400, "A valid media URL is required")
+    try:
+        extractor = get_extractor(clean_url)
+        operation = (extractor.get_stream_target(clean_url, *selection)
+                     if selection else extractor.extract_cached(clean_url))
+        return await asyncio.wait_for(operation, timeout=50)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except asyncio.TimeoutError as exc:
+        raise HTTPException(504, "Extraction timed out. Please retry.") from exc
+    except (DownloadError, httpx.HTTPError, httpx.InvalidURL) as exc:
+        raise HTTPException(502, "The source is unavailable or requires sign-in.") from exc
+
+
 @app.post("/api/extract", response_model=ExtractionResponse)
 async def extract_media(req: ExtractRequest):
-    """Extract media metadata and stream options from a supported media URL."""
-    if "\x00" in req.url:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Invalid URL: contains null bytes",
-        )
-
-    url = req.url.strip()
-    if not url:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Media URL is required",
-        )
-
-    try:
-        extractor = get_extractor(url)
-    except ValueError as e:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(e),
-        )
-
-    try:
-        response = await extractor.extract(url)
-        return response
-    except ValueError as e:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(e),
-        )
-    except Exception as e:
-        logger.exception("Extraction failed for URL: %s", url)
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Media extraction failed: {str(e)}",
-        )
+    return await _resolve_media(req.url)
 
 
 @app.get("/api/download")
 async def download_media(
-    url: str = Query(..., description="Target media URL"),
-    formatId: str = Query("1080p", description="Requested format identifier"),
-    mediaType: str = Query("video", description="Media type: video, audio, photo, or thumbnail"),
-    trimStart: Optional[str] = Query(None, description="Trimming start timestamp (HH:MM:SS or seconds)"),
-    trimEnd: Optional[str] = Query(None, description="Trimming end timestamp (HH:MM:SS or seconds)"),
-    embedCover: bool = Query(True, description="Whether to embed cover art in audio files"),
-    filename: Optional[str] = Query(None, description="Optional custom filename override"),
+    request: Request,
+    url: str = Query(..., max_length=MAX_URL_LENGTH),
+    formatId: str = "auto",
+    mediaType: str = "video",
+    trimStart: str | None = None,
+    trimEnd: str | None = None,
+    embedCover: bool = True,
+    filename: str | None = Query(None, max_length=512),
+    itemIndex: int | None = Query(None, ge=0),
+    photoIndex: int = Query(0, ge=0),
+    subtitleLang: str | None = None,
 ):
-    """Stream media directly to client with real-time FFmpeg processing,
-
-    RFC 5987 Content-Disposition header, and format transcoding.
-    """
-    if "\x00" in url:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Invalid URL: contains null bytes",
-        )
-
-    # Validate trimmer timestamps
-    start_sec: Optional[float] = None
-    end_sec: Optional[float] = None
-
-    if trimStart is not None and trimStart.strip() != "":
-        try:
-            start_sec = parse_trim_timestamp(trimStart)
-        except ValueError as e:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Invalid trimmer time range: {str(e)}",
-            )
-
-    if trimEnd is not None and trimEnd.strip() != "":
-        try:
-            end_sec = parse_trim_timestamp(trimEnd)
-        except ValueError as e:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Invalid trimmer time range: {str(e)}",
-            )
-
-    if start_sec is not None and end_sec is not None:
-        if start_sec >= end_sec:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Invalid trimmer time range: trimStart must be strictly less than trimEnd",
-            )
-
-    clean_url = url.strip()
-    try:
-        extractor = get_extractor(clean_url)
-    except ValueError as e:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
-
-    try:
-        target = await extractor.get_stream_target(clean_url, formatId, mediaType)
-    except Exception as e:
-        logger.exception("Failed to resolve stream target for %s", clean_url)
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to resolve media stream: {str(e)}",
-        )
-
-    file_title = filename or target.title or "media"
-
-    # 0. Subtitles download
-    if target.mediaType == "subtitles" or mediaType == "subtitles":
-        sub_url = target.directUrl
-        if not sub_url:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Subtitle track not found")
-
-        ext = target.ext or "srt"
-        clean_filename = sanitize_filename(file_title, ext=ext)
-        content_disp = build_content_disposition(clean_filename)
-
-        async def _stream_subtitles():
-            async with httpx.AsyncClient(follow_redirects=True) as client:
-                resp = await client.get(sub_url, timeout=20.0)
-                if resp.status_code != 200:
-                    raise HTTPException(status_code=404, detail="Subtitle track could not be retrieved")
-                yield resp.content
-
-        return StreamingResponse(
-            _stream_subtitles(),
-            media_type="text/plain; charset=utf-8",
-            headers={
-                "Content-Disposition": content_disp,
-            },
-        )
-
-    # 1. Photo / Thumbnail download
-    if target.mediaType == "photo" or mediaType in ("photo", "thumbnail"):
-        direct_url = target.directUrl or target.thumbnailUrl
-        if not direct_url:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Photo URL not found")
-
-        ext = target.ext or "jpg"
-        clean_filename = sanitize_filename(file_title, ext=ext)
-        content_disp = build_content_disposition(clean_filename)
-
-        content_type_map = {
-            "jpg": "image/jpeg",
-            "jpeg": "image/jpeg",
-            "png": "image/png",
-            "webp": "image/webp",
-            "gif": "image/gif",
-        }
-        content_type = content_type_map.get(ext.lower(), "image/jpeg")
-
-        async def _stream_direct_image():
-            urls_to_try = [direct_url]
-            if "maxresdefault" in direct_url:
-                urls_to_try.append(direct_url.replace("maxresdefault.jpg", "hqdefault.jpg").replace("maxresdefault.webp", "hqdefault.jpg"))
-
-            async with httpx.AsyncClient(follow_redirects=True) as client:
-                for target_fetch_url in urls_to_try:
-                    try:
-                        async with client.stream("GET", target_fetch_url, timeout=30.0) as resp:
-                            if resp.status_code == 200:
-                                async for chunk in resp.aiter_bytes(chunk_size=64 * 1024):
-                                    yield chunk
-                                return
-                    except Exception:
-                        continue
-                raise HTTPException(status_code=404, detail="Image could not be retrieved")
-
-        return StreamingResponse(
-            _stream_direct_image(),
-            media_type=content_type,
-            headers={
-                "Content-Disposition": content_disp,
-                "Transfer-Encoding": "chunked",
-            },
-        )
-
-    # 2. Audio extraction / transcoding
-    if target.mediaType == "audio" or mediaType == "audio":
-        audio_stream_url = target.audioUrl or target.directUrl or target.videoUrl
-        if not audio_stream_url:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Audio stream not found")
-
-        ext = target.ext or ("mp3" if "mp3" in formatId else "m4a")
-        clean_filename = sanitize_filename(file_title, ext=ext)
-        content_disp = build_content_disposition(clean_filename)
-        content_type = "audio/mpeg" if ext == "mp3" else "audio/mp4"
-
-        stream_gen = ffmpeg_service.stream_audio_transcode(
-            audio_url=audio_stream_url,
-            ext=ext,
-            bitrate=target.targetBitrate or 320,
-            title=target.title,
-            author=target.author,
-            thumbnail_url=target.thumbnailUrl,
-            embed_cover=embedCover,
-            trim_start=trimStart,
-            trim_end=trimEnd,
-        )
-
-        return StreamingResponse(
-            stream_gen,
-            media_type=content_type,
-            headers={
-                "Content-Disposition": content_disp,
-                "Transfer-Encoding": "chunked",
-            },
-        )
-
-    # 3. Video streaming (DASH merge or cut)
-    ext = "mp4"
-    clean_filename = sanitize_filename(file_title, ext=ext)
-    content_disp = build_content_disposition(clean_filename)
-
-    if target.isDashMerge and target.videoUrl and target.audioUrl:
-        # Merge separate DASH video + audio
-        stream_gen = ffmpeg_service.stream_dash_merge(
-            video_url=target.videoUrl,
-            audio_url=target.audioUrl,
-            trim_start=trimStart,
-            trim_end=trimEnd,
-        )
-    elif target.videoUrl:
-        # Stream progressive video with optional cut
-        stream_gen = ffmpeg_service.stream_video_cut(
-            video_url=target.videoUrl,
-            trim_start=trimStart,
-            trim_end=trimEnd,
-        )
-    elif target.directUrl:
-        stream_gen = ffmpeg_service.stream_video_cut(
-            video_url=target.directUrl,
-            trim_start=trimStart,
-            trim_end=trimEnd,
-        )
-    else:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Video stream not available")
-
-    return StreamingResponse(
-        stream_gen,
-        media_type="video/mp4",
-        headers={
-            "Content-Disposition": content_disp,
-            "Transfer-Encoding": "chunked",
-            "Accept-Ranges": "bytes",
-        },
-    )
+    trim = _trim_options(trimStart, trimEnd)
+    if mediaType not in ("audio", "video", "thumbnail", "photo", "subtitles"):
+        raise HTTPException(400, "Unsupported media type")
+    if mediaType == "subtitles" and subtitleLang:
+        formatId = subtitleLang
+    index = itemIndex if itemIndex is not None else photoIndex
+    target = await _resolve_media(url, formatId, mediaType, index)
+    if filename:
+        target.title = filename
+    return await download_response(target, request, trim, embedCover)
 
 
 @app.post("/api/download/zip")
 async def download_album_zip(req: ZipAlbumRequest):
-    """Bundle multi-photo slideshows or albums into an in-memory streaming ZIP archive."""
-    if not req.items:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Album items list cannot be empty",
-        )
-
-    for item in req.items:
-        if "\x00" in item.url:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Invalid URL: contains null bytes",
-            )
-        try:
-            validate_url_ssrf(item.url)
-        except ValueError as e:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=str(e),
-            )
-
-    clean_filename = sanitize_filename(req.albumTitle, ext="zip", default_name="album.zip")
-    content_disp = build_content_disposition(clean_filename)
-
+    """Only deliver archives containing all selected images."""
     try:
         zip_bytes = await zip_service.build_album_zip_bytes(req.items)
-    except FileNotFoundError:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="No media files could be retrieved",
-        )
-    except ValueError as e:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(e),
-        )
-
-    async def _stream_zip():
-        buf = io.BytesIO(zip_bytes)
-        while True:
-            chunk = buf.read(64 * 1024)
-            if not chunk:
-                break
-            yield chunk
-
-    return StreamingResponse(
-        _stream_zip(),
-        media_type="application/zip",
-        headers={
-            "Content-Disposition": content_disp,
-            "Transfer-Encoding": "chunked",
-        },
-    )
+    except FileNotFoundError as exc:
+        raise HTTPException(404, "An album image was empty") from exc
+    except httpx.HTTPError as exc:
+        raise HTTPException(502, "Failed to retrieve all selected images") from exc
+    except (ValueError, httpx.InvalidURL) as exc:
+        raise HTTPException(400, str(exc)) from exc
+    filename = sanitize_filename(req.albumTitle, ext="zip", default_name="album.zip")
+    return Response(zip_bytes, media_type="application/zip",
+                    headers={"Content-Disposition": build_content_disposition(filename)})
 
 
 @app.get("/api/health")
@@ -460,9 +200,21 @@ async def get_health():
     return await health_service.check_health()
 
 
+class UpdateRequest(BaseModel):
+    checkOnly: bool = False
+
+
 @app.post("/api/system/update")
-async def trigger_update():
-    """1-Click self-healing trigger to update yt-dlp."""
+async def trigger_update(request: Request, options: UpdateRequest | None = None):
+    if options and options.checkOnly:
+        version = updater_service.get_current_version()
+        return {"success": version != "unknown", "currentVersion": version}
+    local = {"127.0.0.1", "::1", "localhost"}
+    if not request.client or request.client.host not in local or request.url.hostname not in local:
+        raise HTTPException(403, "Run updates on the local server")
+    origin = request.headers.get("origin")
+    if origin and origin != str(request.base_url).rstrip("/"):
+        raise HTTPException(403, "Updates require a same-origin request")
     return await updater_service.update_ytdlp()
 
 
@@ -496,24 +248,19 @@ async def serve_static_or_spa(full_path: str):
         if src_index.is_file():
             return create_static_file_response(src_index)
 
-    # 1. Check in public/
-    try:
-        public_dir = settings.public_dir.resolve()
-        public_file = (public_dir / clean_path).resolve()
-        if public_file.is_file() and public_file.is_relative_to(public_dir):
-            return create_static_file_response(public_file)
-    except Exception:
-        pass
+    if clean_path == "shortcuts/DownMe.shortcut":
+        clean_path = "shortcuts/downhere.shortcut"
 
-    # 2. Check in src/
-    try:
-        src_dir = settings.src_dir.resolve()
-        src_file = (src_dir / clean_path).resolve()
-        if src_file.is_file() and src_file.is_relative_to(src_dir):
-            return create_static_file_response(src_file)
-    except Exception:
-        pass
+    for root in (settings.public_dir, settings.src_dir):
+        try:
+            asset = (root / clean_path).resolve()
+            if asset.is_relative_to(root.resolve()) and asset.is_file():
+                return create_static_file_response(asset)
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise HTTPException(400, "Invalid asset path") from exc
 
+    if clean_path.startswith(("js/", "css/", "fonts/", "icons/", "shortcuts/")):
+        raise HTTPException(404, "Static asset not found")
 
     # 3. SPA fallback to src/index.html or public/index.html
     src_index = settings.src_dir / "index.html"

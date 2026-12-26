@@ -6,7 +6,6 @@ emoji handling, and OS-forbidden character replacement.
 
 from __future__ import annotations
 
-from pathlib import Path
 import re
 import unicodedata
 import urllib.parse
@@ -52,35 +51,17 @@ def sanitize_filename(
     if not cleaned:
         cleaned = default_name
 
-    # Handle extension
-    if ext:
-        clean_ext = ext.lstrip(".").strip().lower()
-        if clean_ext:
-            # If the name already ends with the extension, don't duplicate
-            if not cleaned.lower().endswith(f".{clean_ext}"):
-                cleaned = f"{cleaned}.{clean_ext}"
+    clean_ext = ext.strip().lstrip(".").lower()
+    suffix = f".{clean_ext}" if re.fullmatch(r"[a-z0-9]{1,12}", clean_ext) else ""
+    if suffix and cleaned.lower().endswith(suffix):
+        cleaned = cleaned[:-len(suffix)].rstrip(". ") or "media"
+    if cleaned.partition(".")[0].rstrip().upper() in WINDOWS_RESERVED_NAMES:
+        cleaned = "_" + cleaned
 
-    # Truncate to safe filesystem length while preserving extension
-    if len(cleaned.encode("utf-8")) > max_length:
-        if ext and cleaned.lower().endswith(f".{ext.lstrip('.').lower()}"):
-            suffix = f".{ext.lstrip('.').lower()}"
-            base = cleaned[: -len(suffix)]
-            # Slice characters until bytes fit
-            while base and len((base + suffix).encode("utf-8")) > max_length:
-                base = base[:-1]
-            cleaned = base + suffix
-        else:
-            while cleaned and len(cleaned.encode("utf-8")) > max_length:
-                cleaned = cleaned[:-1]
-
-    # Check for Windows reserved device names (CON, PRN, AUX, NUL, COM1-9, LPT1-9)
-    # If the file stem matches a reserved name, prefix with an underscore
-    stem = Path(cleaned).stem
-    suffix = Path(cleaned).suffix
-    if stem.upper() in WINDOWS_RESERVED_NAMES:
-        cleaned = f"_{stem}{suffix}"
-
-    return cleaned or default_name
+    # Decode only complete characters within the filesystem byte limit.
+    budget = max(0, max_length - len(suffix))
+    base = cleaned.encode("utf-8")[:budget].decode("utf-8", "ignore").rstrip(". ")
+    return (base or "media") + suffix
 
 
 def to_ascii_fallback(filename: str, default_name: str = "download") -> str:
@@ -88,7 +69,7 @@ def to_ascii_fallback(filename: str, default_name: str = "download") -> str:
     # Split extension if present
     ext = ""
     base = filename
-    if "." in filename:
+    if re.search(r"\.[a-zA-Z0-9]{1,12}$", filename):
         parts = filename.rsplit(".", 1)
         base = parts[0]
         ext = f".{parts[1]}"
@@ -111,7 +92,6 @@ def to_ascii_fallback(filename: str, default_name: str = "download") -> str:
         result = f"_{result}"
 
     return f"{result}{ext}"
-
 
 
 def build_content_disposition(

@@ -40,6 +40,7 @@ export class MediaTrimmer {
    * @param {Function} [onSeek] - Callback to seek preview player
    */
   init(duration, onSeek = null) {
+    this.reset();
     this.duration = Math.max(0, Math.floor(duration || 0));
     this.onSeekCallback = onSeek;
 
@@ -162,7 +163,7 @@ export class MediaTrimmer {
    * @returns {{ trimStart: string|null, trimEnd: string|null, isTrimmed: boolean }}
    */
   getTrimRange() {
-    if (this.duration <= 0 || (this.startSec === 0 && this.endSec >= this.duration)) {
+    if (this.container?.classList.contains('hidden') || this.duration <= 0 || (this.startSec === 0 && this.endSec >= this.duration)) {
       return { trimStart: null, trimEnd: null, isTrimmed: false };
     }
 
@@ -178,12 +179,14 @@ export class MediaTrimmer {
       if (visible) {
         this.container.classList.remove('hidden');
       } else {
+        clearTimeout(this.previewTimeoutId);
         this.container.classList.add('hidden');
       }
     }
   }
 
   reset() {
+    this.onSeekCallback = null;
     this.duration = 0;
     this.startSec = 0;
     this.endSec = 0;

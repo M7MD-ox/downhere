@@ -1,7 +1,7 @@
 /**
  * Client-side Browser Media Muxer (FFmpeg WASM single-threaded)
  * Merges YouTube adaptive video-only + M4A audio streams directly in the browser
- * with zero re-encoding (-c copy) and no server-side ffmpeg required.
+ * Copies full streams and re-encodes trimmed video for frame-accurate cuts.
  */
 
 const FFMPEG_BASE = 'https://cdn.jsdelivr.net/npm/@ffmpeg/ffmpeg@0.12.10/dist/esm';
@@ -93,72 +93,131 @@ export function sanitizeDownloadFilename(title, ext = 'mp4') {
   return `${clean || 'downhere_video'}.${ext}`;
 }
 
-const CHUNK_SIZE = 1024 * 1024; // 1 MB chunks × 4 workers fetch 3–4 MB streams in one wave
+const CHUNK_SIZE = 4 * 1024 * 1024;
 
-async function fetchRangeWithRetry(url, rangeHeader, timeoutMs = 45000) {
-  let lastErr;
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      const r = await fetch(url, {
-        headers: rangeHeader ? { Range: rangeHeader } : {},
-        signal: AbortSignal.timeout(timeoutMs),
-      });
-      if (!r.ok && r.status !== 206) {
-        throw new Error(`Chunk failed (HTTP ${r.status})`);
-      }
-      return r;
-    } catch (err) {
-      lastErr = err;
+async function readRange(url, start, end, total) {
+  const controller = new AbortController();
+  let timer;
+  const resetDeadline = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => controller.abort(), 45000);
+  };
+  resetDeadline();
+  try {
+    const response = await fetch(url, {
+      headers: { Range: 'bytes=' + start + '-' + end },
+      signal: controller.signal,
+    });
+    if (![200, 206].includes(response.status) || !response.body) {
+      throw new Error('Stream failed (HTTP ' + response.status + ')');
     }
+    const size = rangeSize(response, start, end, total);
+    const reader = response.body.getReader();
+    const parts = [];
+    let received = 0;
+    while (true) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      resetDeadline();
+      received += chunk.value.length;
+      if (size.length && received > size.length) throw new Error('Unexpected stream length.');
+      parts.push(chunk.value);
+    }
+    if (!received || (size.length && received !== size.length)) throw new Error('Incomplete media stream.');
+    const bytes = new Uint8Array(received);
+    let offset = 0;
+    for (const part of parts) {
+      bytes.set(part, offset);
+      offset += part.length;
+    }
+    return { bytes, total: size.total || received };
+  } finally {
+    clearTimeout(timer);
+    controller.abort();
   }
-  throw lastErr;
 }
 
-async function fetchStreamChunked(url, onBytesProgress = null) {
-  const firstRes = await fetchRangeWithRetry(url, `bytes=0-${CHUNK_SIZE - 1}`, 45000);
-  if (!firstRes.ok && firstRes.status !== 206) {
-    throw new Error(`Stream failed (HTTP ${firstRes.status})`);
+function rangeSize(response, start, end, total) {
+  if (/^(?:application\/json|text\/)/i.test(response.headers.get('content-type') || '')) {
+    throw new Error('Source did not return media.');
   }
-
-  const firstBuf = new Uint8Array(await firstRes.arrayBuffer());
-  const contentRange = firstRes.headers.get('content-range');
-  const totalMatch = contentRange?.match(/\/(\d+)$/);
-  if (firstRes.status !== 206 || !totalMatch) {
-    if (onBytesProgress) onBytesProgress(firstBuf.length, firstBuf.length);
-    return firstBuf;
+  if (response.status === 200 && start === 0) {
+    return { length: Number(response.headers.get('content-length')) };
   }
-
-  const totalSize = Number(totalMatch[1]);
-  let loaded = firstBuf.length;
-  if (onBytesProgress) onBytesProgress(loaded, totalSize);
-  if (loaded >= totalSize) {
-    return firstBuf;
+  const match = response.headers.get('content-range')?.match(/^bytes (\d+)-(\d+)\/(\d+)$/i);
+  const size = Number(match?.[3]);
+  const last = Number(match?.[2]);
+  if (response.status !== 206 || !Number.isSafeInteger(size) || size <= start ||
+      (total && size !== total) || Number(match[1]) !== start || last !== Math.min(end, size - 1)) {
+    throw new Error('Source returned an inconsistent byte range.');
   }
+  return { length: last - start + 1, total: size };
+}
 
-  const out = new Uint8Array(totalSize);
-  out.set(firstBuf, 0);
-
-  const ranges = [];
-  for (let start = firstBuf.length; start < totalSize; start += CHUNK_SIZE) {
-    ranges.push([start, Math.min(start + CHUNK_SIZE - 1, totalSize - 1)]);
+async function fetchRangeWithRetry(url, start, end, total) {
+  try {
+    return await readRange(url, start, end, total);
+  } catch {
+    // A disconnect may occur while reading the body, after a successful HTTP response.
+    return readRange(url, start, end, total);
   }
+}
 
-  // Fetch up to 3 chunks concurrently
-  let cursor = 0;
+export async function fetchStreamChunked(url, onBytesProgress = null) {
+  const { bytes, total } = await fetchRangeWithRetry(url, 0, CHUNK_SIZE - 1);
+  let loaded = bytes.length;
+  onBytesProgress?.(loaded, total);
+  if (loaded === total) return bytes;
+  const output = new Uint8Array(total);
+  output.set(bytes);
+  let cursor = loaded;
+  let failed = false;
   async function worker() {
-    while (cursor < ranges.length) {
-      const idx = cursor++;
-      const [start, end] = ranges[idx];
-      const r = await fetchRangeWithRetry(url, `bytes=${start}-${end}`, 45000);
-      const chunk = new Uint8Array(await r.arrayBuffer());
-      out.set(chunk, start);
-      loaded += chunk.length;
-      if (onBytesProgress) onBytesProgress(loaded, totalSize);
+    while (!failed && cursor < total) {
+      const start = cursor;
+      cursor += CHUNK_SIZE;
+      try {
+        const end = Math.min(start + CHUNK_SIZE, total) - 1;
+        const chunk = await fetchRangeWithRetry(url, start, end, total);
+        output.set(chunk.bytes, start);
+        loaded += chunk.bytes.length;
+        onBytesProgress?.(loaded, total);
+      } catch (err) {
+        failed = true;
+        throw err;
+      }
     }
   }
+  await Promise.all(Array.from({ length: 4 }, worker));
+  return output;
+}
 
-  await Promise.all(Array.from({ length: Math.min(4, ranges.length) }, () => worker()));
-  return out;
+function inputArgs(file, start, end) {
+  const args = [];
+  if (start != null && start !== '') args.push('-ss', String(start));
+  if (end != null && end !== '') args.push('-to', String(end));
+  return [...args, '-i', file];
+}
+
+function videoTrimArgs(webm) {
+  // Stream copy snaps to an earlier keyframe and can include unwanted footage.
+  return webm
+    ? ['-c:v', 'libvpx', '-deadline', 'realtime', '-c:a', 'libopus']
+    : ['-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '20', '-c:a', 'aac', '-movflags', '+faststart'];
+}
+
+async function convertFiles(ffmpeg, inputs, args, output) {
+  try {
+    for (const [name, bytes] of inputs) await ffmpeg.writeFile(name, bytes);
+    const exitCode = await ffmpeg.exec([...args, output]);
+    if (exitCode !== 0) throw new Error('Conversion failed. Try another format.');
+    const converted = await ffmpeg.readFile(output);
+    if (!converted.byteLength) throw new Error('Conversion produced an empty file.');
+    return converted;
+  } finally {
+    const files = [...inputs.map(([name]) => name), output];
+    await Promise.allSettled(files.map(name => ffmpeg.deleteFile(name)));
+  }
 }
 
 function triggerBlobDownload(bytes, mimeType, filename) {
@@ -193,8 +252,8 @@ export async function muxVideoAndAudio({
     onPercent(Math.min(85, Math.max(5, Math.round(5 + ratio * 80))));
   };
 
-  const ffmpegPromise = getFFmpeg();
-  const [videoBytes, audioBytes] = await Promise.all([
+  const [ffmpeg, videoBytes, audioBytes] = await Promise.all([
+    getFFmpeg(),
     fetchStreamChunked(videoUrl, (l, t) => {
       progress.vLoaded = l;
       progress.vTotal = t;
@@ -206,7 +265,6 @@ export async function muxVideoAndAudio({
       updatePct();
     }),
   ]);
-  const ffmpeg = await ffmpegPromise;
 
   onProgress('Merging video + audio...');
   onPercent(90);
@@ -221,38 +279,25 @@ export async function muxVideoAndAudio({
   const outMime = isWebmPair ? 'video/webm' : 'video/mp4';
   const outFile = `out_merged.${outExt}`;
 
-  await ffmpeg.writeFile(inVideo, videoBytes);
-  await ffmpeg.writeFile(inAudio, audioBytes);
-
-  const args = [];
-  if (trimStart !== null && trimStart !== undefined && trimStart !== '') {
-    args.push('-ss', String(trimStart));
-  }
-  if (trimEnd !== null && trimEnd !== undefined && trimEnd !== '') {
-    args.push('-to', String(trimEnd));
-  }
-  args.push('-i', inVideo, '-i', inAudio);
-  if (isWebmPair) {
+  const args = [
+    ...inputArgs(inVideo, trimStart, trimEnd),
+    ...inputArgs(inAudio, trimStart, trimEnd),
+    '-map', '0:v:0', '-map', '1:a:0',
+  ];
+  if (trimStart != null || trimEnd != null) {
+    args.push(...videoTrimArgs(isWebmPair));
+  } else if (isWebmPair) {
     args.push('-c', 'copy');
   } else if (vExt === 'mp4' && aExt === 'webm') {
     args.push('-c:v', 'copy', '-c:a', 'aac', '-movflags', '+faststart');
   } else {
     args.push('-c', 'copy', '-movflags', '+faststart');
   }
-  args.push('-shortest', outFile);
-
-  await ffmpeg.exec(args);
-  onPercent(96);
-  const data = await ffmpeg.readFile(outFile);
-
-  await Promise.allSettled([
-    ffmpeg.deleteFile(inVideo),
-    ffmpeg.deleteFile(inAudio),
-    ffmpeg.deleteFile(outFile),
-  ]);
+  args.push('-shortest');
+  const data = await convertFiles(ffmpeg, [[inVideo, videoBytes], [inAudio, audioBytes]], args, outFile);
 
   onPercent(100);
-  triggerBlobDownload(data.buffer, outMime, sanitizeDownloadFilename(title, outExt));
+  triggerBlobDownload(data, outMime, sanitizeDownloadFilename(title, outExt));
 }
 
 export async function trimMediaInBrowser({
@@ -268,45 +313,27 @@ export async function trimMediaInBrowser({
   onProgress('Downloading media for trimming...');
   onPercent(5);
 
-  const ffmpegPromise = getFFmpeg();
-  const bytes = await fetchStreamChunked(mediaUrl, (l, t) => {
+  const [ffmpeg, bytes] = await Promise.all([getFFmpeg(), fetchStreamChunked(mediaUrl, (l, t) => {
     const ratio = l / Math.max(1, t);
     onPercent(Math.min(85, Math.max(5, Math.round(5 + ratio * 80))));
-  });
-  const ffmpeg = await ffmpegPromise;
+  })]);
 
   onProgress('Trimming clip in browser...');
   onPercent(90);
 
-  const cleanExt = ['mp4', 'webm', 'm4a', 'mp3'].includes(ext) ? ext : 'mp4';
+  const cleanExt = ['mp4', 'webm', 'm4a', 'mp3', 'ogg', 'wav'].includes(ext) ? ext : 'mp4';
   const inFile = `in_clip.${cleanExt}`;
   const outFile = `out_clip.${cleanExt}`;
-  await ffmpeg.writeFile(inFile, bytes);
-
-  const args = [];
-  if (trimStart !== null && trimStart !== undefined && trimStart !== '') {
-    args.push('-ss', String(trimStart));
+  const args = inputArgs(inFile, trimStart, trimEnd);
+  if (mimeType.startsWith('video/')) {
+    args.push(...videoTrimArgs(cleanExt === 'webm'));
+  } else {
+    args.push('-vn', '-c:a', 'copy');
   }
-  if (trimEnd !== null && trimEnd !== undefined && trimEnd !== '') {
-    args.push('-to', String(trimEnd));
-  }
-  args.push('-i', inFile, '-c', 'copy');
-  if (cleanExt === 'mp4' || cleanExt === 'm4a') {
-    args.push('-movflags', '+faststart');
-  }
-  args.push(outFile);
-
-  await ffmpeg.exec(args);
-  onPercent(96);
-  const data = await ffmpeg.readFile(outFile);
-
-  await Promise.allSettled([
-    ffmpeg.deleteFile(inFile),
-    ffmpeg.deleteFile(outFile),
-  ]);
+  const data = await convertFiles(ffmpeg, [[inFile, bytes]], args, outFile);
 
   onPercent(100);
-  triggerBlobDownload(data.buffer, mimeType, sanitizeDownloadFilename(title, cleanExt));
+  triggerBlobDownload(data, mimeType, sanitizeDownloadFilename(title, cleanExt));
 }
 
 export async function extractMp3InBrowser({
@@ -322,23 +349,17 @@ export async function extractMp3InBrowser({
   onProgress('Downloading stream for MP3 conversion...');
   onPercent(5);
 
-  const ffmpegPromise = getFFmpeg();
-  const bytes = await fetchStreamChunked(mediaUrl, (l, t) => {
+  const [ffmpeg, bytes] = await Promise.all([getFFmpeg(), fetchStreamChunked(mediaUrl, (l, t) => {
     const ratio = l / Math.max(1, t);
     onPercent(Math.min(68, Math.max(5, Math.round(5 + ratio * 63))));
-  });
-  if (!isFFmpegReady()) {
-    onProgress('Loading MP3 encoder...');
-  }
-  const ffmpeg = await ffmpegPromise;
+  })]);
 
   onProgress('Converting to MP3...');
   onPercent(70);
 
-  const cleanExt = ['mp4', 'webm', 'm4a', 'mp3'].includes(inputExt) ? inputExt : 'mp4';
+  const cleanExt = ['mp4', 'webm', 'm4a', 'mp3', 'ogg', 'wav'].includes(inputExt) ? inputExt : 'mp4';
   const inFile = `in_audio_src.${cleanExt}`;
   const outFile = 'out_audio.mp3';
-  await ffmpeg.writeFile(inFile, bytes);
 
   const progressHandler = ({ progress }) => {
     if (typeof progress === 'number' && progress >= 0 && progress <= 1) {
@@ -347,28 +368,17 @@ export async function extractMp3InBrowser({
   };
   ffmpeg.on('progress', progressHandler);
 
-  const args = [];
-  if (trimStart !== null && trimStart !== undefined && trimStart !== '') {
-    args.push('-ss', String(trimStart));
-  }
-  if (trimEnd !== null && trimEnd !== undefined && trimEnd !== '') {
-    args.push('-to', String(trimEnd));
-  }
-  args.push('-i', inFile, '-vn', '-acodec', 'libmp3lame', '-b:a', bitrate, '-ar', '44100', outFile);
-
+  const args = [
+    ...inputArgs(inFile, trimStart, trimEnd),
+    '-vn', '-acodec', 'libmp3lame', '-b:a', bitrate, '-ar', '44100',
+  ];
   let data;
   try {
-    await ffmpeg.exec(args);
-    onPercent(97);
-    data = await ffmpeg.readFile(outFile);
+    data = await convertFiles(ffmpeg, [[inFile, bytes]], args, outFile);
   } finally {
     ffmpeg.off('progress', progressHandler);
-    await Promise.allSettled([
-      ffmpeg.deleteFile(inFile),
-      ffmpeg.deleteFile(outFile),
-    ]);
   }
 
   onPercent(100);
-  triggerBlobDownload(data.buffer, 'audio/mpeg', sanitizeDownloadFilename(title, 'mp3'));
+  triggerBlobDownload(data, 'audio/mpeg', sanitizeDownloadFilename(title, 'mp3'));
 }

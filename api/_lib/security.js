@@ -28,7 +28,9 @@ export function checkRateLimit(req, res) {
     bucket = { windowStart: now, count: 0 };
     rateBuckets.set(ip, bucket);
   }
-  bucket.count += 1;
+  // A browser download consists of consecutive byte ranges, often hundreds per file.
+  const isChunk = req.method === 'GET' && req.url.startsWith('/api/download?') && /^bytes=\d+-\d*$/i.test(req.headers.range || '');
+  bucket.count += isChunk ? 0.05 : 1;
 
   if (rateBuckets.size > 1000) {
     for (const [k, v] of rateBuckets) {
@@ -77,7 +79,8 @@ export function sanitizeFilename(name, fallback = 'downhere_Media') {
     .replace(/[<>:"/\\|?*\x00-\x1f]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim()
-    .slice(0, 90);
+    .slice(0, 90).replace(/[\uD800-\uDFFF]$/u, '');
+  if (/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(cleaned)) return '_' + cleaned;
   return cleaned || fallback;
 }
 
@@ -129,7 +132,7 @@ export function isPrivateIp(ip) {
   if (net.isIPv6(clean)) {
     if (clean === '::' || clean === '::1') return true;
     if (clean.startsWith('fc') || clean.startsWith('fd')) return true;
-    if (/^fe[89ab]/.test(clean)) return true;
+    if (/^(fe[89ab]|ff)/.test(clean)) return true;
     return false;
   }
   return false;
@@ -140,12 +143,14 @@ export function validatePublicUrl(rawUrl) {
     throw new Error('Missing URL parameter.');
   }
   const trimmed = rawUrl.trim();
+  if (trimmed.length > 8192 || /[\u0000-\u001f\\]/.test(trimmed)) throw new Error('Invalid URL.');
   let parsed;
   try {
     parsed = new URL(trimmed);
   } catch {
     throw new Error('Invalid URL format. Please provide an http:// or https:// URL.');
   }
+  if (parsed.username || parsed.password) throw new Error('URL credentials are not permitted.');
   if (!['http:', 'https:'].includes(parsed.protocol)) {
     throw new Error('Only http:// and https:// URLs are supported.');
   }
@@ -167,7 +172,7 @@ export function validatePublicUrl(rawUrl) {
   if (net.isIP(host) && isPrivateIp(host)) {
     throw new Error('Private IP addresses are not permitted.');
   }
-  return trimmed;
+  return parsed.href;
 }
 
 export async function assertSafeRemoteUrl(rawUrl) {
@@ -178,6 +183,7 @@ export async function assertSafeRemoteUrl(rawUrl) {
     return valid;
   }
   const records = await dns.lookup(host, { all: true }).catch(() => []);
+  if (!records.length) throw new Error('Could not resolve the source host.');
   for (const rec of records) {
     if (isPrivateIp(rec.address)) {
       throw new Error('URL resolved to a private or internal IP address.');
@@ -186,13 +192,25 @@ export async function assertSafeRemoteUrl(rawUrl) {
   return valid;
 }
 
+async function fetchSource(url, init) {
+  try {
+    return await fetch(url, init);
+  } catch (err) {
+    if (init.signal?.aborted || !['GET', 'HEAD'].includes(init.method || 'GET') || !(err instanceof TypeError)) {
+      throw err;
+    }
+    return fetch(url, init);
+  }
+}
+
 export async function safeFetch(rawUrl, init = {}, maxRedirects = 5) {
   let currentUrl = await assertSafeRemoteUrl(rawUrl);
   for (let i = 0; i <= maxRedirects; i++) {
-    const res = await fetch(currentUrl, { ...init, redirect: 'manual' });
-    if (res.status >= 300 && res.status < 400) {
+    const res = await fetchSource(currentUrl, { ...init, redirect: 'manual' });
+    if (init.redirect !== 'manual' && [301, 302, 303, 307, 308].includes(res.status)) {
       const loc = res.headers.get('location');
       if (!loc) return res;
+      await res.body?.cancel();
       currentUrl = await assertSafeRemoteUrl(new URL(loc, currentUrl).toString());
       continue;
     }

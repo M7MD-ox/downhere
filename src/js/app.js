@@ -9,7 +9,7 @@ import { trimmer } from './trimmer.js';
 import { dragDrop } from './dragdrop.js';
 import { healthMonitor } from './health.js';
 import { clipboardDetector, initClipboardDetector } from './clipboard.js';
-import { shareTargetHandler, applyShareTarget } from './share-target.js';
+import { shareTargetHandler, applyShareTarget, extractUrlFromText } from './share-target.js';
 import { muxVideoAndAudio, trimMediaInBrowser, extractMp3InBrowser, preloadFFmpeg } from './muxer.js';
 
 export class DownMeApp {
@@ -61,10 +61,9 @@ export class DownMeApp {
     this.activeMediaType = 'video'; // 'video' | 'audio' | 'photo' | 'subtitles'
     this.selectedVideoFormat = '1080p';
     this.selectedAudioFormat = 'mp3-320';
-    this.selectedSubtitleLang = '';
     this.selectedPhotoIndices = new Set();
-    this.isExtracting = false;
-    this.lastDetectedClipboard = '';
+    this.extraction = null;
+    this.mediaUrl = '';
   }
 
   init() {
@@ -94,14 +93,13 @@ export class DownMeApp {
     if (this.urlInput) {
       this.urlInput.addEventListener('input', () => this._onUrlInputChange());
       
-      // Auto-extract immediately on paste (Ctrl+V, context menu paste, mobile paste)
-      this.urlInput.addEventListener('paste', () => {
-        setTimeout(() => {
-          const val = (this.urlInput?.value || '').trim();
-          if (val && this._isValidMediaUrl(val)) {
-            this.startExtraction();
-          }
-        }, 80);
+      this.urlInput.addEventListener('paste', (event) => {
+        const pasted = extractUrlFromText(event.clipboardData?.getData('text/plain'));
+        if (!pasted || !this._isValidMediaUrl(pasted)) return;
+        event.preventDefault();
+        this.urlInput.value = pasted;
+        this._onUrlInputChange();
+        this.startExtraction();
       });
 
       this.urlInput.addEventListener('keydown', (e) => {
@@ -167,13 +165,15 @@ export class DownMeApp {
       this.clearBtn.classList.toggle('hidden', val.length === 0);
     }
 
+    if (this.mediaUrl && this.mediaUrl !== val) this.resetState();
+    if (!this.mediaUrl && !this.currentData) this._setStatus('', '');
     this._detectAndDisplayPlatform(val);
 
     // Auto-extract when a full supported URL is entered/pasted
     if (this._inputDebounceTimer) clearTimeout(this._inputDebounceTimer);
-    if (val && this._isValidMediaUrl(val) && !this.isExtracting) {
+    if (val && this._isValidMediaUrl(val) && !this.extraction) {
       this._inputDebounceTimer = setTimeout(() => {
-        if (this.urlInput?.value.trim() === val && !this.isExtracting && !this.currentData) {
+        if (this.urlInput?.value.trim() === val && !this.extraction && !this.currentData) {
           this.startExtraction();
         }
       }, 500);
@@ -186,7 +186,7 @@ export class DownMeApp {
     if (!/^https?:\/\//i.test(clean)) return false;
     try {
       const parsed = new URL(clean);
-      return Boolean(parsed.hostname && parsed.hostname.includes('.'));
+      return !/\s/.test(clean) && !parsed.username && !parsed.password && parsed.hostname.includes('.');
     } catch {
       return false;
     }
@@ -195,21 +195,7 @@ export class DownMeApp {
   _detectAndDisplayPlatform(url) {
     if (!this.platformIcon) return;
 
-    let platform = 'generic';
-    if (/youtube\.com|youtu\.be/i.test(url)) {
-      platform = 'youtube';
-    } else if (/facebook\.com|fb\.watch|fb\.com/i.test(url)) {
-      platform = 'facebook';
-    } else if (/tiktok\.com/i.test(url)) {
-      platform = 'tiktok';
-    } else if (/pinterest\.com|pin\.it/i.test(url)) {
-      platform = 'pinterest';
-    } else if (/instagram\.com|instagr\.am/i.test(url)) {
-      platform = 'instagram';
-    } else if (/(?:^|\.)(?:x|twitter)\.com/i.test(url)) {
-      platform = 'twitter';
-    }
-
+    const platform = this._detectPlatformName(url);
     this.platformIcon.className = `spotlight-platform-icon platform-${platform}`;
     this.platformIcon.innerHTML = this._getPlatformSvg(platform);
   }
@@ -252,7 +238,7 @@ export class DownMeApp {
       this._onUrlInputChange();
       this.urlInput.focus();
     }
-    this.resetState();
+    if (this.currentData || this.extraction) this.resetState();
   }
 
   _handleIncomingParams() {
@@ -291,7 +277,6 @@ export class DownMeApp {
   }
 
   showClipboardBanner(url) {
-    this.lastDetectedClipboard = url;
     if (clipboardDetector && typeof clipboardDetector.showBanner === 'function') {
       clipboardDetector.showBanner(url, this._detectPlatformName(url));
     } else {
@@ -316,12 +301,14 @@ export class DownMeApp {
   }
 
   _detectPlatformName(url) {
-    if (/youtube\.com|youtu\.be/i.test(url)) return 'youtube';
-    if (/facebook\.com|fb\.watch/i.test(url)) return 'facebook';
-    if (/tiktok\.com/i.test(url)) return 'tiktok';
-    if (/pinterest\.com|pin\.it/i.test(url)) return 'pinterest';
-    if (/instagram\.com/i.test(url)) return 'instagram';
-    if (/(?:^|\.)(?:x|twitter)\.com/i.test(url)) return 'twitter';
+    if (!this._isValidMediaUrl(url)) return 'generic';
+    const host = new URL(url).hostname;
+    if (/(^|\.)(youtube(?:-nocookie)?\.com|youtu\.be)$/.test(host)) return 'youtube';
+    if (/(^|\.)(facebook\.com|fb\.watch|fb\.com)$/.test(host)) return 'facebook';
+    if (/(^|\.)tiktok\.com$/.test(host)) return 'tiktok';
+    if (/(^|\.)(pinterest\.[a-z.]+|pin\.it)$/.test(host)) return 'pinterest';
+    if (/(^|\.)(instagram\.com|instagr\.am)$/.test(host)) return 'instagram';
+    if (/(^|\.)(x|twitter)\.com$/.test(host)) return 'twitter';
     return 'generic';
   }
 
@@ -335,24 +322,37 @@ export class DownMeApp {
       return;
     }
 
-    if (this.isExtracting) return;
-    this.isExtracting = true;
+    if (!this._isValidMediaUrl(url)) {
+      this._setStatus('Enter a valid HTTP or HTTPS media link.', 'error');
+      return;
+    }
+    if (this.extraction && this.mediaUrl === url) return;
+    this.resetState();
+    this.mediaUrl = url;
+    const controller = new AbortController();
+    this.extraction = controller;
+    const timeout = setTimeout(() => controller.abort(), 60000);
     this._setExtractingState(true);
     this._setStatus('Analyzing and extracting media streams...', 'loading');
 
     try {
-      const data = await api.extractMedia(url);
-      this.currentData = data;
+      const media = await api.extractMedia(url, controller.signal);
+      if (this.extraction !== controller) return;
+      this.currentData = media;
       this._setStatus('', '');
-      this._populateExtractedData(data);
-      this._saveRecentItem(url, data);
+      this._populateExtractedData(media);
+      this._saveRecentItem(url, media);
     } catch (err) {
+      if (this.extraction !== controller) return;
+      const message = controller.signal.aborted ? 'Extraction timed out. Please try again.' : err.message;
       this.resetState(false);
-      const errorMsg = err.message || 'Extraction failed. Please check the URL.';
-      this._setStatus(errorMsg, 'error');
+      this._setStatus(message || 'Extraction failed. Please check the URL.', 'error');
     } finally {
-      this.isExtracting = false;
-      this._setExtractingState(false);
+      clearTimeout(timeout);
+      if (this.extraction === controller) {
+        this.extraction = null;
+        this._setExtractingState(false);
+      }
     }
   }
 
@@ -366,14 +366,14 @@ export class DownMeApp {
   }
 
   _populateExtractedData(data) {
-    const originalUrl = (this.urlInput?.value || '').trim();
+    const originalUrl = this.mediaUrl;
     const defaultVideoFmt = (data.formats?.video?.find(v => v.formatId === '1080p' || v.isDefault) || data.formats?.video?.[0])?.formatId || '1080p';
     const defaultAudioFmt = (data.formats?.audio?.find(a => a.formatId === 'mp3-320') || data.formats?.audio?.[0])?.formatId || 'mp3-320';
     const fallbackVideoUrl = data.formats?.video?.length && originalUrl
-      ? api.buildDownloadUrl({ url: originalUrl, formatId: defaultVideoFmt, mediaType: 'video' })
+      ? api.buildDownloadUrl({ url: originalUrl, formatId: defaultVideoFmt, mediaType: 'video', inline: true })
       : null;
     const fallbackAudioUrl = data.formats?.audio?.length && originalUrl
-      ? api.buildDownloadUrl({ url: originalUrl, formatId: defaultAudioFmt, mediaType: 'audio' })
+      ? api.buildDownloadUrl({ url: originalUrl, formatId: defaultAudioFmt, mediaType: 'audio', embedCover: false, inline: true })
       : null;
 
     const photoProxyBuilder = originalUrl
@@ -386,16 +386,13 @@ export class DownMeApp {
     // 1. Render in-app preview with fallback stream URLs for trim preview & photo CORP proxy
     previewer.renderPreview(data, fallbackVideoUrl, fallbackAudioUrl, photoProxyBuilder, thumbProxyUrl);
 
-    if (data.formats?.video?.some(v => v.muxed === false)) {
-      preloadFFmpeg();
-    }
-
     // 2. Setup dynamic format tabs based on what this link actually has
     const hasVideo = Boolean(data.formats?.video?.length);
     const hasAudio = Boolean(data.formats?.audio?.length);
     const canExtractAudio = Boolean(hasAudio || hasVideo);
     const hasPhotos = Boolean(data.items?.length || data.mediaType === 'photo' || data.mediaType === 'album' || data.thumbnail);
     const hasSubtitles = Boolean(data.subtitles?.length);
+    this.embedCoverCheckbox?.closest('label')?.classList.toggle('hidden', !data.serverProcessing || !data.thumbnail);
 
     this.formatTabs.forEach((tab) => {
       const type = tab.getAttribute('data-type');
@@ -458,10 +455,10 @@ export class DownMeApp {
         { formatId: 'mp3-128', label: 'MP3 128 kbps (Compact)' },
       ];
       (data.formats?.audio || []).forEach((fmt) => {
-        if (fmt.ext !== 'mp3') {
+        if (!fmt.formatId.startsWith('mp3-')) {
           audioOptions.push({
             formatId: fmt.formatId,
-            label: `${fmt.label || fmt.formatId} (Direct)`,
+            label: data.serverProcessing ? fmt.label : `${fmt.label || fmt.formatId} (Direct)`,
           });
         }
       });
@@ -520,6 +517,8 @@ export class DownMeApp {
     // Default media type tab after controls are ready
     if (hasVideo) {
       this.setMediaType('video');
+    } else if (hasAudio && data.mediaType === 'audio') {
+      this.setMediaType('audio');
     } else if (hasPhotos) {
       this.setMediaType('photo');
     } else if (hasAudio) {
@@ -547,7 +546,7 @@ export class DownMeApp {
     if (this.audioQualitySection) {
       const hasAnyAudioSource = Boolean(this.currentData?.formats?.audio?.length || this.currentData?.formats?.video?.length);
       this.audioQualitySection.classList.toggle('hidden', type !== 'audio' || !hasAnyAudioSource);
-      if (type === 'audio' && hasAnyAudioSource) {
+      if (type === 'audio' && hasAnyAudioSource && !this.currentData?.serverProcessing) {
         preloadFFmpeg();
       }
     }
@@ -583,6 +582,10 @@ export class DownMeApp {
       tile.setAttribute('data-index', String(index));
 
       const img = document.createElement('img');
+      img.onerror = () => {
+        img.onerror = null;
+        img.src = api.buildDownloadUrl({ url: this.mediaUrl, mediaType: 'photo', itemIndex: index, inline: true });
+      };
       img.src = item.thumbnail || item.url;
       img.alt = `Photo ${index + 1}`;
       img.loading = 'lazy';
@@ -601,6 +604,7 @@ export class DownMeApp {
         } else {
           this.selectedPhotoIndices.add(index);
           tile.classList.add('selected');
+          if (this.activeMediaType !== 'photo') this.setMediaType('photo');
           previewer.goToPhoto(index);
         }
         this._updateAlbumZipButtonText();
@@ -632,6 +636,9 @@ export class DownMeApp {
     if (!this.downloadAlbumZipBtn) return;
     const count = this.selectedPhotoIndices.size;
     this.downloadAlbumZipBtn.disabled = count === 0;
+    if (this.selectAllPhotosBtn) {
+      this.selectAllPhotosBtn.textContent = count === this.currentData.items.length ? 'Deselect All' : 'Select All';
+    }
     const text = count === 1
       ? 'Download Selected Photo (1)'
       : `Download Selected as ZIP (${count} Photos)`;
@@ -651,7 +658,7 @@ export class DownMeApp {
       .filter(({ idx }) => this.selectedPhotoIndices.has(idx));
 
     if (selectedEntries.length === 1) {
-      const originalUrl = (this.urlInput?.value || '').trim();
+      const originalUrl = this.mediaUrl;
       const targetIdx = selectedEntries[0].idx;
       this._setStatus('', '');
       api.triggerDownload({
@@ -663,14 +670,22 @@ export class DownMeApp {
       return;
     }
 
+    if (selectedEntries.length > 25) {
+      this._setStatus('Select up to 25 photos at a time for each ZIP file.', 'error');
+      return;
+    }
     const selectedItems = selectedEntries.map(({ item }) => item);
+    const media = this.currentData;
+    this.downloadAlbumZipBtn.disabled = true;
     this._setStatus('Packaging selected high-res photos into ZIP...', '');
 
     try {
       await api.downloadAlbumZip(this.currentData.title || 'downhere_Album', selectedItems);
-      this._setStatus('ZIP download started!', 'success');
+      if (media === this.currentData) this._setStatus('ZIP download started!', 'success');
     } catch (err) {
-      this._setStatus(err.message || 'ZIP download failed.', 'error');
+      if (media === this.currentData) this._setStatus(err.message || 'ZIP download failed.', 'error');
+    } finally {
+      if (media === this.currentData) this._updateAlbumZipButtonText();
     }
   }
 
@@ -680,7 +695,7 @@ export class DownMeApp {
       return;
     }
 
-    const originalUrl = (this.urlInput?.value || '').trim();
+    const originalUrl = this.mediaUrl;
     const trimInfo = trimmer.getTrimRange();
 
     let formatId = this.selectedVideoFormat;
@@ -714,190 +729,77 @@ export class DownMeApp {
 
     const embedCover = this.embedCoverCheckbox ? this.embedCoverCheckbox.checked : true;
 
-    // If YouTube/adaptive video has no audio track (muxed === false) and an audio stream exists,
-    // merge video + audio directly in the browser via FFmpeg WASM.
-    const selectedVideoFmt = mediaType === 'video'
-      ? (this.currentData.formats?.video || []).find(v => v.formatId === formatId)
-      : null;
-    const selectedAudioFmt = mediaType === 'audio'
-      ? (this.currentData.formats?.audio || []).find(a => a.formatId === formatId)
-      : null;
-    const audioList = this.currentData.formats?.audio || [];
-    const matchedAudioFmt = selectedVideoFmt?.ext === 'webm'
-      ? (audioList.find(a => a.ext === 'webm') || audioList[0])
-      : (audioList.find(a => a.ext === 'm4a') || audioList[0]);
-
-    if (mediaType === 'audio' && formatId.startsWith('mp3-')) {
-      const nativeMp3 = audioList.find((a) => a.ext === 'mp3');
-      if (nativeMp3 && !trimInfo.isTrimmed) {
-        api.triggerDownload({
-          url: originalUrl,
-          formatId: nativeMp3.formatId,
-          mediaType: 'audio',
-          embedCover,
-        });
-        this._showDownloadStartedFeedback('MP3 Audio download started!');
-        return;
-      }
-
-      const bitrateMap = { 'mp3-320': '320k', 'mp3-192': '192k', 'mp3-128': '128k' };
-      const bitrate = bitrateMap[formatId] || '192k';
-
-      let srcUrl = null;
-      let inputExt = 'mp4';
-      if (audioList.length > 0) {
-        const srcAudio = audioList.find((a) => a.ext === 'm4a') || audioList[0];
-        srcUrl = api.buildDownloadUrl({ url: originalUrl, formatId: srcAudio.formatId, mediaType: 'audio' });
-        inputExt = srcAudio.ext || 'm4a';
-      } else {
-        const videoList = this.currentData.formats?.video || [];
-        const srcVideo =
-          videoList.find((v) => v.formatId === 'sd' || v.formatId === '360p' || v.formatId === '480p') ||
-          videoList[videoList.length - 1] ||
-          videoList[0];
-        if (srcVideo) {
-          srcUrl = api.buildDownloadUrl({ url: originalUrl, formatId: srcVideo.formatId, mediaType: 'video' });
-          inputExt = srcVideo.ext || 'mp4';
-        }
-      }
-
-      if (srcUrl) {
-        if (this.downloadPrimaryBtn) this.downloadPrimaryBtn.disabled = true;
-        this._setStatus(`Converting audio to MP3 (${bitrate})...`, 'loading');
-        this._setProgress(5);
-        extractMp3InBrowser({
-          mediaUrl: srcUrl,
-          inputExt,
-          bitrate,
-          title: this.currentData.title || 'downhere_audio',
-          trimStart: trimInfo.trimStart,
-          trimEnd: trimInfo.trimEnd,
-          onProgress: (msg) => this._setStatus(msg, 'loading'),
-          onPercent: (pct) => this._setProgress(pct),
-        })
-          .then(() => {
-            this._showDownloadStartedFeedback('MP3 Audio download started!');
-          })
-          .catch((err) => {
-            this._setStatus(err?.message || 'MP3 conversion failed.', 'error');
-          })
-          .finally(() => {
-            if (this.downloadPrimaryBtn) this.downloadPrimaryBtn.disabled = false;
-            setTimeout(() => this._setProgress(0), 1500);
-          });
-        return;
+    const options = { url: originalUrl, formatId, mediaType, embedCover, subtitleLang, subtitleExt, itemIndex };
+    if (mediaType === 'audio' || mediaType === 'video') {
+      options.trimStart = trimInfo.trimStart;
+      options.trimEnd = trimInfo.trimEnd;
+      if (!this.currentData.serverProcessing) {
+        const conversion = this._browserConversion(options, trimInfo.isTrimmed);
+        if (conversion) return;
       }
     }
-
-    if (mediaType === 'video' && selectedVideoFmt?.muxed === false && matchedAudioFmt) {
-      const videoUrl = api.buildDownloadUrl({ url: originalUrl, formatId, mediaType: 'video' });
-      const audioUrl = api.buildDownloadUrl({ url: originalUrl, formatId: matchedAudioFmt.formatId, mediaType: 'audio' });
-      if (this.downloadPrimaryBtn) this.downloadPrimaryBtn.disabled = true;
-      this._setStatus('Preparing HD video + audio merge...', 'loading');
-      this._setProgress(5);
-      muxVideoAndAudio({
-        videoUrl,
-        audioUrl,
-        videoExt: selectedVideoFmt.ext || 'mp4',
-        audioExt: matchedAudioFmt.ext || 'm4a',
-        title: this.currentData.title || 'downhere_video',
-        trimStart: trimInfo.trimStart,
-        trimEnd: trimInfo.trimEnd,
-        onProgress: (msg) => this._setStatus(msg, 'loading'),
-        onPercent: (pct) => this._setProgress(pct),
-      })
-        .then(() => {
-          this._showDownloadStartedFeedback('HD Video + Audio download started!');
-        })
-        .catch(() => {
-          api.triggerDownload({
-            url: originalUrl,
-            formatId,
-            mediaType,
-            trimStart: trimInfo.trimStart,
-            trimEnd: trimInfo.trimEnd,
-            embedCover,
-            subtitleLang,
-            subtitleExt,
-            itemIndex,
-          });
-          this._showDownloadStartedFeedback('Video download started!');
-        })
-        .finally(() => {
-          if (this.downloadPrimaryBtn) this.downloadPrimaryBtn.disabled = false;
-          setTimeout(() => this._setProgress(0), 1500);
-        });
-      return;
-    }
-
-    if (trimInfo.isTrimmed && (mediaType === 'video' || mediaType === 'audio')) {
-      const ext = mediaType === 'audio'
-        ? (selectedAudioFmt?.ext || 'm4a')
-        : (selectedVideoFmt?.ext || 'mp4');
-      const mimeType = ext === 'webm'
-        ? (mediaType === 'audio' ? 'audio/webm' : 'video/webm')
-        : ext === 'mp3'
-          ? 'audio/mpeg'
-          : ext === 'm4a'
-            ? 'audio/mp4'
-            : 'video/mp4';
-      const mediaUrl = api.buildDownloadUrl({ url: originalUrl, formatId, mediaType });
-      if (this.downloadPrimaryBtn) this.downloadPrimaryBtn.disabled = true;
-      this._setStatus('Preparing trimmed clip...', 'loading');
-      this._setProgress(5);
-      trimMediaInBrowser({
-        mediaUrl,
-        ext,
-        mimeType,
-        title: this.currentData.title || 'downhere_clip',
-        trimStart: trimInfo.trimStart,
-        trimEnd: trimInfo.trimEnd,
-        onProgress: (msg) => this._setStatus(msg, 'loading'),
-        onPercent: (pct) => this._setProgress(pct),
-      })
-        .then(() => {
-          this._showDownloadStartedFeedback('Trimmed clip download started!');
-        })
-        .catch(() => {
-          api.triggerDownload({
-            url: originalUrl,
-            formatId,
-            mediaType,
-            trimStart: trimInfo.trimStart,
-            trimEnd: trimInfo.trimEnd,
-            embedCover,
-            subtitleLang,
-            subtitleExt,
-            itemIndex,
-          });
-          this._showDownloadStartedFeedback(mediaType === 'audio' ? 'Audio download started!' : 'Video download started!');
-        })
-        .finally(() => {
-          if (this.downloadPrimaryBtn) this.downloadPrimaryBtn.disabled = false;
-          setTimeout(() => this._setProgress(0), 1500);
-        });
-      return;
-    }
-
-    const typeLabels = {
-      audio: 'Audio download started!',
-      thumbnail: 'Thumbnail download started!',
-      photo: 'Image download started!',
-      subtitles: 'Subtitles download started!',
-      video: 'Video download started!',
+    const labels = {
+      audio: formatId.startsWith('mp3-') ? 'MP3 Audio' : 'Audio',
+      thumbnail: 'Thumbnail', photo: 'Image', subtitles: 'Subtitles', video: 'Video',
     };
-    api.triggerDownload({
-      url: originalUrl,
-      formatId: formatId,
-      mediaType: mediaType,
-      trimStart: (mediaType === 'video' || mediaType === 'audio') ? trimInfo.trimStart : null,
-      trimEnd: (mediaType === 'video' || mediaType === 'audio') ? trimInfo.trimEnd : null,
-      embedCover: embedCover,
-      subtitleLang: subtitleLang,
-      subtitleExt: subtitleExt,
-      itemIndex: itemIndex
-    });
-    this._showDownloadStartedFeedback(typeLabels[mediaType] || 'Download started!');
+    api.triggerDownload(options);
+    this._showDownloadStartedFeedback(labels[mediaType] + ' download started!');
+  }
+
+  _browserConversion(options, trimmed) {
+    const { url, formatId, mediaType, trimStart, trimEnd } = options;
+    const { video = [], audio = [] } = this.currentData.formats;
+    const selected = (this.currentData.formats[mediaType] || []).find(f => f.formatId === formatId);
+    const clip = { trimStart, trimEnd, title: this.currentData.title };
+    if (mediaType === 'audio' && formatId.startsWith('mp3-')) {
+      const source = audio.find(f => f.ext === 'm4a') || audio[0] || video.find(f => f.muxed) || video.at(-1);
+      if (!source) {
+        this._setStatus('No audio source is available.', 'error');
+        return true;
+      }
+      const mediaUrl = api.buildDownloadUrl({
+        url, formatId: source.formatId, mediaType: audio.length ? 'audio' : 'video',
+      });
+      const bitrate = formatId.slice(4) + 'k';
+      this._runConversion(extractMp3InBrowser, { ...clip, mediaUrl, inputExt: source.ext, bitrate }, 'MP3 Audio');
+      return true;
+    }
+    const mediaUrl = api.buildDownloadUrl({ url, formatId, mediaType });
+    if (mediaType === 'video' && selected?.muxed === false) {
+      const source = audio.find(f => f.ext === (selected.ext === 'webm' ? 'webm' : 'm4a')) || audio[0];
+      if (!source) {
+        this._setStatus('This quality has no audio stream. Choose another format.', 'error');
+        return true;
+      }
+      const audioUrl = api.buildDownloadUrl({ url, formatId: source.formatId, mediaType: 'audio' });
+      this._runConversion(muxVideoAndAudio, {
+        ...clip, videoUrl: mediaUrl, audioUrl, videoExt: selected.ext, audioExt: source.ext,
+      }, 'HD Video + Audio');
+      return true;
+    }
+    if (!trimmed) return false;
+    const ext = selected?.ext || 'mp4';
+    const mimeType = { m4a: 'audio/mp4', mp3: 'audio/mpeg' }[ext] || mediaType + '/' + ext;
+    this._runConversion(trimMediaInBrowser, { ...clip, mediaUrl, ext, mimeType }, 'Trimmed clip');
+    return true;
+  }
+
+  async _runConversion(convert, options, label) {
+    const media = this.currentData;
+    this.downloadPrimaryBtn.disabled = true;
+    try {
+      await convert({
+        ...options,
+        onProgress: message => { if (media === this.currentData) this._setStatus(message, 'loading'); },
+        onPercent: percent => { if (media === this.currentData) this._setProgress(percent); },
+      });
+      if (media === this.currentData) this._showDownloadStartedFeedback(label + ' download started!');
+    } catch (err) {
+      if (media === this.currentData) this._setStatus(err.message || 'Media processing failed.', 'error');
+    } finally {
+      this.downloadPrimaryBtn.disabled = false;
+      if (media === this.currentData) this._setProgress(0);
+    }
   }
 
   _setProgress(pct = 0) {
@@ -971,6 +873,14 @@ export class DownMeApp {
   }
 
   resetState(clearStatus = true) {
+    clearTimeout(this._inputDebounceTimer);
+    clearTimeout(this._downloadBtnResetTimer);
+    const label = this.downloadPrimaryBtn?.querySelector('span');
+    if (label) label.textContent = 'Download';
+    this.extraction?.abort();
+    this.extraction = null;
+    this.mediaUrl = '';
+    this._setExtractingState(false);
     this.currentData = null;
     this.selectedPhotoIndices.clear();
     previewer.resetPreview();
@@ -991,7 +901,7 @@ export class DownMeApp {
     try {
       const raw = localStorage.getItem('downme_recent_v1');
       const parsed = raw ? JSON.parse(raw) : [];
-      return Array.isArray(parsed) ? parsed : [];
+      return Array.isArray(parsed) ? parsed.filter(entry => this._isValidMediaUrl(entry?.url)).slice(0, 8) : [];
     } catch {
       return [];
     }

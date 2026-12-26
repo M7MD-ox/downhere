@@ -13,8 +13,9 @@
     "test:maintenance": "node scripts/test-maintenance.mjs --mock",
     "test:maintenance:live": "node scripts/test-maintenance.mjs --live",
     "test:e2e": "node --test tests/e2e/*.spec.js",
-    "test:all": "node scripts/test-maintenance.mjs --mock && node --test tests/e2e/*.spec.js",
-    "update:extractors": "uv run python -c \"import asyncio; from server.services.updater_service import updater_service; asyncio.run(updater_service.update_ytdlp())\""
+    "test:server": "uv run --frozen python -m tests.test_full_stack && uv run --frozen python -m unittest tests.test_processing",
+    "test:all": "npm run test:maintenance && npm test && npm run test:server",
+    "update:extractors": "uv run python -m server.services.updater_service"
   },
   "keywords": [
     "media-downloader",

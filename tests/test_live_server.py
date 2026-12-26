@@ -4,7 +4,9 @@ import socket
 import subprocess
 import sys
 import time
+
 import httpx
+
 
 def find_free_port():
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
@@ -22,7 +24,7 @@ def test_live_server():
 
     print(f"Starting test server on port {port}...")
     proc = subprocess.Popen(
-        ["uv", "run", "uvicorn", "server.main:app", "--host", "127.0.0.1", "--port", str(port)],
+        [sys.executable, "-m", "uvicorn", "server.main:app", "--host", "127.0.0.1", "--port", str(port)],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True
@@ -34,11 +36,11 @@ def test_live_server():
         ready = False
         for _ in range(20):
             try:
-                res = httpx.get(f"{base_url}/api/health", timeout=1.0)
+                res = httpx.get(f"{base_url}/", timeout=1.0)
                 if res.status_code == 200:
                     ready = True
                     break
-            except Exception:
+            except httpx.HTTPError:
                 time.sleep(0.5)
 
         assert ready, "Server failed to boot within 10 seconds"
@@ -86,8 +88,10 @@ def test_live_server():
             # 7. Health probe
             r = client.get("/api/health")
             assert r.status_code == 200
-            assert r.json()["status"] in ("healthy", "operational")
-            print("[PASS] GET /api/health -> 200 healthy")
+            health = r.json()
+            assert health["status"] in ("healthy", "degraded")
+            assert set(health["platforms"]) == {"youtube", "facebook", "tiktok", "pinterest"}
+            print(f"[PASS] GET /api/health -> 200 {health['status']}")
 
             # 8. SPA fallback
             r = client.get("/deep/client/route")
@@ -102,13 +106,14 @@ def test_live_server():
             assert r.headers["content-type"] == "application/json"
             print("[PASS] GET /api/nonexistent -> 404 JSON")
 
-        print("\nALL LIVE SERVER TESTS PASSED PERFECTLY!")
+        print("\nAll live server checks passed.")
     finally:
         proc.terminate()
         try:
             proc.wait(timeout=3)
-        except Exception:
+        except subprocess.TimeoutExpired:
             proc.kill()
+            proc.wait()
 
 if __name__ == "__main__":
     test_live_server()

@@ -8,19 +8,20 @@ from __future__ import annotations
 
 import asyncio
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any
+
 import httpx
 import yt_dlp
 
 from server.config import settings
 from server.extractors.base import (
+    URL_PATTERNS,
     AudioFormat,
     BaseExtractor,
     ExtractionResponse,
-    StreamTarget,
-    URL_PATTERNS,
     VideoFormat,
 )
+from server.utils.remote import media_client
 
 
 class FacebookExtractor(BaseExtractor):
@@ -40,14 +41,14 @@ class FacebookExtractor(BaseExtractor):
                 ),
                 "Accept-Language": "en-US,en;q=0.9",
             }
-            async with httpx.AsyncClient(
+            async with media_client(
                 follow_redirects=True,
                 timeout=12.0,
                 headers=headers,
             ) as client:
                 resp = await client.get(url)
                 return str(resp.url)
-        except Exception:
+        except httpx.HTTPError:
             return url
 
     def _get_ydl_opts(self) -> dict[str, Any]:
@@ -57,6 +58,7 @@ class FacebookExtractor(BaseExtractor):
             "skip_download": True,
             "extract_flat": False,
             "noplaylist": True,
+            "socket_timeout": 15,
         }
         if settings.cookies_file:
             opts["cookiefile"] = settings.cookies_file
@@ -66,7 +68,7 @@ class FacebookExtractor(BaseExtractor):
         with yt_dlp.YoutubeDL(self._get_ydl_opts()) as ydl:
             return ydl.extract_info(url, download=False) or {}
 
-    async def _fallback_html_extract(self, url: str) -> Optional[dict[str, Any]]:
+    async def _fallback_html_extract(self, url: str) -> dict[str, Any] | None:
         """Scrape public video streams directly from Facebook page HTML if available."""
         try:
             headers = {
@@ -78,7 +80,7 @@ class FacebookExtractor(BaseExtractor):
                 "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
                 "Sec-Fetch-Mode": "navigate",
             }
-            async with httpx.AsyncClient(
+            async with media_client(
                 follow_redirects=True,
                 timeout=15.0,
                 headers=headers,
@@ -107,17 +109,17 @@ class FacebookExtractor(BaseExtractor):
                         {"format_id": "sd", "url": sd_url, "height": 360, "ext": "mp4"} if sd_url else None,
                     ],
                 }
-        except Exception:
-            pass
+        except httpx.HTTPError:
+            return None
         return None
 
     async def extract(self, url: str) -> ExtractionResponse:
         canonical_url = await self.resolve_url(url)
 
-        info: Optional[dict[str, Any]] = None
+        info: dict[str, Any] | None = None
         try:
             info = await asyncio.to_thread(self._extract_sync, canonical_url)
-        except Exception:
+        except yt_dlp.utils.DownloadError:
             info = await self._fallback_html_extract(canonical_url)
 
         if not info:
@@ -129,9 +131,15 @@ class FacebookExtractor(BaseExtractor):
         duration = int(info.get("duration") or 0)
         thumbnail_url = info.get("thumbnail")
 
-        all_formats = [f for f in (info.get("formats") or []) if f]
+        formats = [f for f in info.get("formats") or [] if f and f.get("url")]
+        audio_tracks = [f for f in formats if f.get("vcodec") == "none" and f.get("acodec") != "none"]
+        audio_track = max(audio_tracks, key=lambda f: f.get("abr") or 0, default={})
+        all_formats = [f for f in formats if f.get("vcodec") != "none"]
+        all_formats.sort(key=lambda f: (f.get("height") or 0, f.get("tbr") or 0), reverse=True)
+        if not all_formats:
+            raise ValueError("No downloadable Facebook video found")
 
-        video_formats: List[VideoFormat] = []
+        video_formats: list[VideoFormat] = []
         direct_streams: dict[str, Any] = {
             "title": title,
             "author": author,
@@ -209,12 +217,16 @@ class FacebookExtractor(BaseExtractor):
                 direct_streams[fid] = {"video_url": cand["url"]}
 
         # Audio formats
-        best_audio_url = None
-        if video_formats:
-            # Facebook progressive streams have embedded audio
-            best_audio_url = video_formats[0].rawVideoUrl
+        if not video_formats:
+            raise ValueError("No supported Facebook video format found")
+        for video in video_formats:
+            source = next(f for f in all_formats if f["url"] == video.rawVideoUrl)
+            if source.get("acodec") == "none":
+                video.rawAudioUrl = audio_track.get("url")
+            video.progressive = source.get("protocol", "https") in ("http", "https")
+        best_audio_url = audio_track.get("url") or video_formats[0].rawVideoUrl
 
-        audio_formats: List[AudioFormat] = [
+        audio_formats: list[AudioFormat] = [
             AudioFormat(
                 formatId="mp3-320",
                 label="MP3 High Quality (320 kbps)",
@@ -242,62 +254,11 @@ class FacebookExtractor(BaseExtractor):
             author=author,
             duration=duration,
             thumbnail=thumbnail_url,
-            previewUrl=video_formats[0].rawVideoUrl if video_formats else None,
+            previewUrl=next((v.rawVideoUrl for v in video_formats if not v.rawAudioUrl), None),
             mediaType="video",
             formats={"video": video_formats, "audio": audio_formats},
             subtitles=None,
             items=None,
             canDownloadAsZip=False,
             directStreams=direct_streams,
-        )
-
-    async def get_stream_target(
-        self,
-        url: str,
-        format_id: str,
-        media_type: str,
-    ) -> StreamTarget:
-        extract_res = await self.extract(url)
-
-        if media_type in ("photo", "thumbnail") or format_id in ("thumbnail", "photo", "original", "orig"):
-            return StreamTarget(
-                mediaType="photo",
-                title=extract_res.title,
-                author=extract_res.author,
-                directUrl=extract_res.thumbnail,
-                ext="jpg",
-            )
-
-        best_audio_url = extract_res.directStreams.get("best_audio_url")
-
-        if media_type == "audio":
-            return StreamTarget(
-                mediaType="audio",
-                title=extract_res.title,
-                author=extract_res.author,
-                thumbnailUrl=extract_res.thumbnail,
-                audioUrl=best_audio_url,
-                ext="mp3" if "mp3" in format_id else "m4a",
-                needsTranscode=True,
-                targetBitrate=320 if "320" in format_id else 160,
-            )
-
-        video_info = extract_res.directStreams.get(format_id)
-        if not video_info:
-            vf_list = extract_res.formats.get("video") or []
-            if vf_list:
-                format_id = vf_list[0].formatId
-                video_info = extract_res.directStreams.get(format_id)
-
-        v_url = video_info.get("video_url") if video_info else None
-
-        return StreamTarget(
-            mediaType="video",
-            title=extract_res.title,
-            author=extract_res.author,
-            thumbnailUrl=extract_res.thumbnail,
-            videoUrl=v_url,
-            directUrl=v_url,
-            ext="mp4",
-            isDashMerge=False,
         )

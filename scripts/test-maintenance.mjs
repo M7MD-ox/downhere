@@ -68,13 +68,12 @@ const MAX_RETRIES = 3;
 // Parse command line arguments
 const args = process.argv.slice(2);
 const isMock = args.includes('--mock');
-const isLive = args.includes('--live');
 const isJson = args.includes('--json');
 const isHelp = args.includes('--help') || args.includes('-h');
 const healthUrlArg = args.find(a => a.startsWith('--health-url='));
 const updateUrlArg = args.find(a => a.startsWith('--update-url='));
-const healthUrl = healthUrlArg ? healthUrlArg.split('=')[1] : 'http://localhost:8000/api/health';
-const updateUrl = updateUrlArg ? updateUrlArg.split('=')[1] : 'http://localhost:8000/api/system/update';
+const healthUrl = healthUrlArg ? healthUrlArg.split('=')[1] : 'http://localhost:3000/api/health';
+const updateUrl = updateUrlArg ? updateUrlArg.split('=')[1] : 'http://localhost:3000/api/system/update';
 
 if (isHelp) {
   console.log(`
@@ -84,8 +83,8 @@ Usage: node scripts/test-maintenance.mjs [options]
 Options:
   --live               Force live upstream extraction probing
   --mock               Run offline with validated deterministic mock fixtures
-  --health-url=<url>   Specify custom URL for /api/health check (default: http://localhost:8000/api/health)
-  --update-url=<url>   Specify custom URL for /api/system/update check (default: http://localhost:8000/api/system/update)
+  --health-url=<url>   Specify custom URL for /api/health check (default: http://localhost:3000/api/health)
+  --update-url=<url>   Specify custom URL for /api/system/update check (default: http://localhost:3000/api/system/update)
   --json               Output JSON summary report
   --help, -h           Show this help message
 
@@ -119,12 +118,13 @@ export function checkPrerequisites() {
   }
 
   try {
-    const ytdlpOut = execSync('uv run --no-project --with yt-dlp yt-dlp --version', {
+    const ytdlpOut = execSync('uv run --frozen --no-sync yt-dlp --version', {
       stdio: ['ignore', 'pipe', 'ignore'],
       encoding: 'utf-8',
     });
     diagnostics.ytdlp.available = true;
     diagnostics.ytdlp.version = ytdlpOut.trim();
+    diagnostics.ytdlp.useProject = true;
   } catch {
     try {
       const directYt = execSync('yt-dlp --version', { stdio: ['ignore', 'pipe', 'ignore'], encoding: 'utf-8' });
@@ -144,30 +144,26 @@ export function checkPrerequisites() {
     // Not installed
   }
 
-  const allReady = diagnostics.node.available && diagnostics.ffmpeg.available && (diagnostics.uv.available || diagnostics.ytdlp.available);
+  const allReady = diagnostics.node.available && diagnostics.ffmpeg.available && diagnostics.ytdlp.available;
   return { ready: allReady, diagnostics };
 }
 
 /**
  * Execute yt-dlp metadata extraction with retry and exponential backoff
  */
-async function probeUrlWithYtDlp(url, retries = MAX_RETRIES, timeoutMs = DEFAULT_TIMEOUT_MS) {
+async function probeUrlWithYtDlp(url, useProject, retries = MAX_RETRIES, timeoutMs = DEFAULT_TIMEOUT_MS) {
   for (let attempt = 1; attempt <= retries; attempt++) {
     const start = performance.now();
     try {
       const data = await new Promise((resolve, reject) => {
-        const proc = spawn('uv', [
-          'run',
-          '--no-project',
-          '--with',
-          'yt-dlp',
-          'yt-dlp',
+        const launcher = useProject ? ['run', '--no-sync', '--frozen', 'yt-dlp'] : [];
+        const proc = spawn(useProject ? 'uv' : 'yt-dlp', [
+          ...launcher,
           '--js-runtimes',
           'node',
           '--dump-json',
           '--skip-download',
           '--no-warnings',
-          '--no-check-certificates',
           url,
         ]);
 
@@ -229,7 +225,7 @@ async function verifyStreamUrlReachable(streamUrl, timeoutMs = 5000) {
 
   try {
     // Attempt byte-range request first (0-1024 bytes) to test live CDN streaming
-    let res = await fetch(streamUrl, {
+    const res = await fetch(streamUrl, {
       method: 'GET',
       headers: {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36',
@@ -238,7 +234,7 @@ async function verifyStreamUrlReachable(streamUrl, timeoutMs = 5000) {
       signal: controller.signal,
     });
 
-    clearTimeout(timer);
+    await res.body?.cancel();
 
     if (res.status === 200 || res.status === 206 || res.status === 302 || res.status === 301) {
       return { reachable: true, status: res.status, reason: 'Stream chunk accessible' };
@@ -247,6 +243,7 @@ async function verifyStreamUrlReachable(streamUrl, timeoutMs = 5000) {
     // Fallback to HEAD request if Range was rejected
     const headRes = await fetch(streamUrl, {
       method: 'HEAD',
+      signal: controller.signal,
       headers: {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36',
       },
@@ -258,8 +255,9 @@ async function verifyStreamUrlReachable(streamUrl, timeoutMs = 5000) {
       reason: headRes.status >= 200 && headRes.status < 400 ? 'HEAD verified' : `HTTP ${headRes.status}`,
     };
   } catch (err) {
-    clearTimeout(timer);
     return { reachable: false, status: 0, reason: err.message };
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -323,7 +321,7 @@ async function probeUpdateEndpoint(endpointUrl, timeoutMs = 5000) {
       ok: true,
       status: res.status,
       data: json,
-      valid: json && (json.success === true || json.status === 'ok' || json.currentVersion !== undefined),
+      valid: json?.success === true && Boolean(json.currentVersion),
     };
   } catch (err) {
     clearTimeout(timer);
@@ -419,7 +417,7 @@ export async function runMaintenanceSuite() {
     }
 
     // Live Probe Execution
-    const probe = await probeUrlWithYtDlp(platform.testUrl);
+    const probe = await probeUrlWithYtDlp(platform.testUrl, prereqs.diagnostics.ytdlp.useProject);
 
     if (probe.success) {
       const title = probe.data.title || 'Untitled';
@@ -427,8 +425,9 @@ export async function runMaintenanceSuite() {
       const formatsCount = formats.length;
 
       // Extract a candidate video/audio stream URL to verify reachability
-      const sampleFormat = formats.find(f => f.url && f.url.startsWith('http')) || { url: probe.data.url };
-      let streamCheck = { reachable: true, reason: 'Stream URL present' };
+      const sampleFormat = formats.find(f => f.url?.startsWith('http') && f.vcodec !== 'none' && f.ext === 'mp4')
+        || { url: probe.data.url };
+      let streamCheck = { reachable: false, reason: 'Missing stream URL' };
 
       if (sampleFormat && sampleFormat.url) {
         streamCheck = await verifyStreamUrlReachable(sampleFormat.url, 4000);
@@ -447,6 +446,11 @@ export async function runMaintenanceSuite() {
           reachable: false,
         });
         if (!isJson) console.log(`FAIL (Zero formats)`);
+      } else if (!streamCheck.reachable) {
+        networkErrors++;
+        results.push({ platform: platform.name, status: 'UNREACHABLE', latency: probe.elapsed + 'ms',
+          formats: formatsCount, title: title.slice(0, 32), details: streamCheck.reason, reachable: false });
+        if (!isJson) console.log('Failed to reach stream: ' + streamCheck.reason);
       } else {
         results.push({
           platform: platform.name,
@@ -516,8 +520,10 @@ export async function runMaintenanceSuite() {
   if (healthProbe.ok && healthProbe.valid) {
     if (!isJson) console.log('OK (Operational)');
   } else if (healthProbe.ok) {
+    assertionFailures++;
     if (!isJson) console.log(`WARN (Responded with invalid schema)`);
   } else {
+    networkErrors++;
     if (!isJson) console.log(`OFFLINE / NOT RUNNING (${healthProbe.error || 'Connection refused'})`);
   }
 
@@ -529,9 +535,11 @@ export async function runMaintenanceSuite() {
     ? { ok: true, valid: true, data: { success: true, message: 'yt-dlp is up to date' } }
     : await probeUpdateEndpoint(updateUrl);
 
-  if (updateProbe.ok) {
+  if (updateProbe.ok && updateProbe.valid) {
     if (!isJson) console.log('OK (Update check verified)');
   } else {
+    if (updateProbe.ok) assertionFailures++;
+    else networkErrors++;
     if (!isJson) console.log(`OFFLINE / NOT RUNNING (${updateProbe.error || 'Connection refused'})`);
   }
 
@@ -580,7 +588,8 @@ export async function runMaintenanceSuite() {
     console.warn(`\n[WARN] ${networkErrors} platform(s) encountered transient network errors.`);
     process.exit(EXIT_CODES.NETWORK_ERROR);
   } else {
-    console.log('\n[SUCCESS] All 4 platforms operational. Upstream extractors healthy. (Exit Code 0)');
+    console.log(isMock ? '\n[SUCCESS] Mock maintenance scenarios passed. No live platforms were checked.'
+      : '\n[SUCCESS] All 4 platforms and both backend endpoints passed.');
     process.exit(EXIT_CODES.SUCCESS);
   }
 }

@@ -21,13 +21,21 @@ export async function onRequest(context) {
     });
   }
 
-  // 1. Resolve backend target from Cloudflare Pages Environment Variables or active tunnel
-  const backendBase = env.BACKEND_URL || 'https://tops-fcc-alexandria-toronto.trycloudflare.com';
+  // 1. Resolve backend target from Cloudflare Pages Environment Variables
+  const backendBase = env.BACKEND_URL?.trim();
+
+  if (url.pathname === '/api/system/update') {
+    return Response.json({ detail: 'Run updates on the local server.' }, { status: 403 });
+  }
 
   if (backendBase) {
     try {
       const targetUrl = new URL(url.pathname + url.search, backendBase);
-      const headers = new Headers(request.headers);
+      if (targetUrl.origin === url.origin) throw new Error('Invalid backend URL');
+      const headers = new Headers();
+      for (const key of ['Content-Type', 'Accept', 'Range', 'User-Agent']) {
+        if (request.headers.has(key)) headers.set(key, request.headers.get(key));
+      }
       headers.set('X-Forwarded-Host', url.host);
       headers.set('X-Forwarded-Proto', url.protocol.replace(':', ''));
 
@@ -50,11 +58,11 @@ export async function onRequest(context) {
         statusText: response.statusText,
         headers: newHeaders,
       });
-    } catch (err) {
+    } catch {
       return new Response(
         JSON.stringify({
           success: false,
-          error: `Error connecting to backend (${backendBase}): ${err.message}`,
+          error: 'Unable to connect to the configured backend.',
         }),
         {
           status: 502,
@@ -71,7 +79,7 @@ export async function onRequest(context) {
   if (url.pathname === '/api/health') {
     return new Response(
       JSON.stringify({
-        status: 'online',
+        status: 'degraded',
         service: 'DownMe Cloudflare Gateway',
         frontend: 'operational',
         backend_configured: false,

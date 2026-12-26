@@ -9,25 +9,24 @@ import os
 import shutil
 import subprocess
 from pathlib import Path
-from typing import Optional
 
 from pydantic import BaseModel
 
 
 class SystemPaths(BaseModel):
     ffmpeg_path: str
-    ffprobe_path: Optional[str] = None
-    node_path: Optional[str] = None
+    ffprobe_path: str | None = None
+    node_path: str | None = None
     yt_dlp_version: str = "unknown"
     ffmpeg_version: str = "unknown"
     node_version: str = "unknown"
 
 
 class Settings(BaseModel):
-    host: str = os.getenv("DOWNME_HOST", "0.0.0.0")
-    port: int = int(os.getenv("DOWNME_PORT", "3000"))
+    host: str = os.getenv("DOWNME_HOST", os.getenv("HOST", "0.0.0.0"))
+    port: int = int(os.getenv("DOWNME_PORT", os.getenv("PORT", "3000")))
     debug: bool = os.getenv("DOWNME_DEBUG", "false").lower() in ("true", "1", "yes")
-    cookies_file: Optional[str] = os.getenv("DOWNME_COOKIES_FILE", None)
+    cookies_file: str | None = os.getenv("DOWNME_COOKIES_FILE", None)
     base_dir: Path = Path(__file__).resolve().parent.parent
     public_dir: Path = base_dir / "public"
     src_dir: Path = base_dir / "src"
@@ -46,7 +45,7 @@ def _detect_tool_version(cmd: list[str]) -> str:
         output = (proc.stdout or proc.stderr).strip()
         first_line = output.splitlines()[0] if output else "unknown"
         return first_line.strip()
-    except Exception:
+    except (OSError, subprocess.SubprocessError, UnicodeError):
         return "unknown"
 
 
@@ -65,7 +64,7 @@ def detect_system_paths() -> SystemPaths:
         import yt_dlp.version
 
         yt_ver = yt_dlp.version.__version__
-    except Exception:
+    except ImportError:
         yt_ver = "unknown"
 
     return SystemPaths(

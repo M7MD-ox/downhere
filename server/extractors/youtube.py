@@ -8,31 +8,19 @@ and subtitles (.srt/.vtt) using in-memory yt-dlp with Node.js challenge solving.
 from __future__ import annotations
 
 import asyncio
-from typing import Any, Dict, List, Optional
+from typing import Any
+
 import yt_dlp
 
 from server.config import settings, system_paths
 from server.extractors.base import (
-    AlbumItem,
+    URL_PATTERNS,
     AudioFormat,
     BaseExtractor,
     ExtractionResponse,
-    StreamTarget,
     Subtitle,
-    URL_PATTERNS,
-    VideoFormat,
     build_real_video_formats,
 )
-
-TARGET_RESOLUTIONS = [
-    (2160, "4k", "4K Ultra HD"),
-    (1440, "1440p", "1440p Quad HD"),
-    (1080, "1080p", "1080p Full HD"),
-    (720, "720p", "720p HD"),
-    (480, "480p", "480p SD"),
-    (360, "360p", "360p"),
-    (240, "240p", "240p"),
-]
 
 
 class YouTubeExtractor(BaseExtractor):
@@ -48,6 +36,7 @@ class YouTubeExtractor(BaseExtractor):
             "skip_download": True,
             "extract_flat": False,
             "noplaylist": True,
+            "socket_timeout": 15,
         }
         if system_paths.node_path:
             opts["js_runtimes"] = {"node": {}}
@@ -99,14 +88,14 @@ class YouTubeExtractor(BaseExtractor):
         best_audio = None
         audio_candidates = [
             f for f in all_formats
-            if f.get("acodec") != "none" and (f.get("vcodec") == "none" or not f.get("vcodec"))
+            if f.get("url") and f.get("acodec") != "none" and (f.get("vcodec") == "none" or not f.get("vcodec"))
         ]
         if audio_candidates:
             # Sort by audio bitrate (abr)
             best_audio = max(audio_candidates, key=lambda f: (f.get("abr") or 0))
         elif all_formats:
             # Fallback to any format containing audio
-            with_audio = [f for f in all_formats if f.get("acodec") != "none"]
+            with_audio = [f for f in all_formats if f.get("url") and f.get("acodec") != "none"]
             if with_audio:
                 best_audio = max(with_audio, key=lambda f: (f.get("abr") or 0))
 
@@ -118,8 +107,11 @@ class YouTubeExtractor(BaseExtractor):
             check_muxed=True,
         )
 
+        if not video_formats and not best_audio:
+            raise ValueError("No downloadable YouTube stream found")
+
         # Build Audio Formats
-        audio_formats: List[AudioFormat] = [
+        audio_formats: list[AudioFormat] = [
             AudioFormat(
                 formatId="mp3-320",
                 label="MP3 High Quality (320 kbps)",
@@ -147,7 +139,7 @@ class YouTubeExtractor(BaseExtractor):
         ]
 
         # 3. Subtitles
-        subtitles_list: List[Subtitle] = []
+        subtitles_list: list[Subtitle] = []
         raw_subs = info.get("subtitles") or {}
         raw_auto = info.get("automatic_captions") or {}
 
@@ -210,87 +202,10 @@ class YouTubeExtractor(BaseExtractor):
             duration=duration,
             thumbnail=thumbnail_url,
             previewUrl=preview_url,
-            mediaType="video",
-            formats={"video": video_formats, "audio": audio_formats},
+            mediaType="video" if video_formats else "audio",
+            formats={"video": video_formats, "audio": audio_formats if best_audio else []},
             subtitles=subtitles_list if subtitles_list else None,
             items=None,
             canDownloadAsZip=False,
             directStreams=direct_streams,
-        )
-
-    async def get_stream_target(
-        self,
-        url: str,
-        format_id: str,
-        media_type: str,
-    ) -> StreamTarget:
-        """Resolve direct stream URLs for YouTube video/audio/thumbnail/subtitles."""
-        extract_res = await self.extract(url)
-
-        if media_type in ("photo", "thumbnail") or format_id in ("thumbnail", "photo", "original", "orig"):
-            return StreamTarget(
-                mediaType="photo",
-                title=extract_res.title,
-                author=extract_res.author,
-                directUrl=extract_res.thumbnail,
-                ext="jpg",
-            )
-
-        if media_type == "subtitles":
-            subs = extract_res.subtitles or []
-            matched = next((s for s in subs if s.lang == format_id), subs[0] if subs else None)
-            if not matched or not matched.url:
-                raise ValueError(f"Subtitle language '{format_id}' not found")
-            return StreamTarget(
-                mediaType="subtitles",
-                title=extract_res.title,
-                author=extract_res.author,
-                directUrl=matched.url,
-                ext=matched.ext or "srt",
-            )
-
-        best_audio_url = extract_res.directStreams.get("best_audio_url")
-
-        if media_type == "audio":
-            bitrate = 320
-            ext = "mp3"
-            if "192" in format_id:
-                bitrate = 192
-            elif "m4a" in format_id or "aac" in format_id:
-                ext = "m4a"
-                bitrate = 160
-
-            return StreamTarget(
-                mediaType="audio",
-                title=extract_res.title,
-                author=extract_res.author,
-                thumbnailUrl=extract_res.thumbnail,
-                audioUrl=best_audio_url,
-                ext=ext,
-                needsTranscode=True,
-                targetBitrate=bitrate,
-            )
-
-        # Video stream
-        video_info = extract_res.directStreams.get(format_id)
-        if not video_info:
-            # Fallback to first available video format
-            vf_list = extract_res.formats.get("video") or []
-            if vf_list:
-                format_id = vf_list[0].formatId
-                video_info = extract_res.directStreams.get(format_id)
-
-        v_url = video_info.get("video_url") if video_info else None
-        a_url = video_info.get("audio_url") if video_info else best_audio_url
-
-        return StreamTarget(
-            mediaType="video",
-            title=extract_res.title,
-            author=extract_res.author,
-            thumbnailUrl=extract_res.thumbnail,
-            videoUrl=v_url,
-            audioUrl=a_url,
-            ext="mp4",
-            isDashMerge=bool(v_url and a_url and v_url != a_url),
-            directUrl=v_url if not a_url or v_url == a_url else None,
         )

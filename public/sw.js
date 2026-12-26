@@ -3,13 +3,12 @@
  * Milestone M3: PWA, iOS Integration & Smart UX
  *
  * Cache Strategy:
- * - downme-v1 cache namespace
- * - Cache-First for static assets, scripts, stylesheets, and local Thmanyah fonts (/fonts/*.otf)
- * - Stale-While-Revalidate for HTML navigations with graceful fallback to /offline.html
+ * - Cache-first for local fonts and icons
+ * - Network-first for HTML navigations, scripts and styles with an offline fallback
  * - Network-Only for /api/* requests so media extraction and status are always live
  */
 
-const CACHE_NAME = 'downhere-v11';
+const CACHE_NAME = 'downhere-v12';
 
 // Critical precache assets required for instant offline booting
 const PRECACHE_ASSETS = [
@@ -75,7 +74,7 @@ self.addEventListener('activate', (event) => {
     caches.keys().then((cacheNames) => {
       return Promise.all(
         cacheNames.map((name) => {
-          if (name !== CACHE_NAME && name !== 'downhere-ffmpeg-v1') {
+          if (name !== CACHE_NAME && /^down(?:here|me)-v\d+$/.test(name)) {
             console.log(`[ServiceWorker] Deleting obsolete cache: ${name}`);
             return caches.delete(name);
           }
@@ -94,7 +93,7 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(request.url);
 
   // 1. Bypass non-GET requests (e.g. POST /api/extract, POST /api/download/zip)
-  if (request.method !== 'GET') {
+  if (request.method !== 'GET' || url.origin !== self.location.origin) {
     return;
   }
 
@@ -133,11 +132,16 @@ self.addEventListener('fetch', (event) => {
         try {
           const networkResponse = await fetch(request);
           if (networkResponse && networkResponse.status === 200) {
-            cache.put(request, networkResponse.clone());
+            const key = request.mode === 'navigate' && url.pathname === '/' ? '/' : request;
+            await cache.put(key, networkResponse.clone()).catch(() => {});
           }
           return networkResponse;
         } catch {
-          const cachedResponse = await cache.match(request);
+          // Precache requests can omit Origin while ES modules and fonts send it.
+          const cachedResponse = await cache.match(request, {
+            ignoreSearch: request.mode === 'navigate',
+            ignoreVary: PRECACHE_ASSETS.includes(url.pathname),
+          });
           if (cachedResponse) return cachedResponse;
           if (request.mode === 'navigate') {
             const offlineFallback = await cache.match('/offline.html');
@@ -165,7 +169,7 @@ self.addEventListener('fetch', (event) => {
     event.respondWith(
       (async () => {
         const cache = await caches.open(CACHE_NAME);
-        const cachedResponse = await cache.match(request);
+        const cachedResponse = await cache.match(request, { ignoreVary: PRECACHE_ASSETS.includes(url.pathname) });
 
         if (cachedResponse) {
           return cachedResponse;
@@ -173,8 +177,8 @@ self.addEventListener('fetch', (event) => {
 
         try {
           const networkResponse = await fetch(request);
-          if (networkResponse && (networkResponse.status === 200 || networkResponse.type === 'basic')) {
-            cache.put(request, networkResponse.clone());
+          if (networkResponse?.status === 200) {
+            await cache.put(request, networkResponse.clone()).catch(() => {});
           }
           return networkResponse;
         } catch {
