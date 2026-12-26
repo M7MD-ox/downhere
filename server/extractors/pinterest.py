@@ -10,6 +10,7 @@ Resolves pin.it shortlinks and extracts:
 from __future__ import annotations
 
 import asyncio
+import html as html_lib
 import json
 import logging
 import re
@@ -129,6 +130,7 @@ class PinterestExtractor(BaseExtractor):
 
         # 1. Fetch via Resource API or page HTML
         pin_data = await self._fetch_pin_resource(pin_id) if pin_id.isdigit() else None
+        page_html = ""
 
         if not pin_data:
             # Try fetching HTML
@@ -139,7 +141,8 @@ class PinterestExtractor(BaseExtractor):
                     headers=PINTEREST_HEADERS,
                 ) as client:
                     resp = await client.get(canonical_url)
-                    pin_data = self._extract_pws_data(resp.text)
+                    page_html = resp.text
+                    pin_data = self._extract_pws_data(page_html)
             except httpx.HTTPError:
                 logger.debug("Unable to read Pinterest page", exc_info=True)
 
@@ -165,8 +168,59 @@ class PinterestExtractor(BaseExtractor):
         if pages:
             return self._build_idea_pin_response(pages, pin_data, pin_id)
 
-        # 4. Image or Animated GIF pin
+        # 4. Image or Animated GIF pin (with HTML meta/media fallback)
+        if not pin_data and page_html:
+            html_fallback = self._extract_html_fallback(page_html, pin_id)
+            if html_fallback:
+                return html_fallback
         return self._build_image_or_gif_response(pin_data, pin_id)
+
+    def _extract_html_fallback(self, page_html: str, pin_id: str) -> ExtractionResponse | None:
+        title_match = re.search(r"<title[^>]*>([^<]+)</title>", page_html, re.IGNORECASE)
+        title = html_lib.unescape(title_match.group(1)).strip() if title_match else "Pinterest Pin"
+        title = re.sub(r"\s*\|\s*Pinterest.*$", "", title, flags=re.IGNORECASE).strip() or "Pinterest Pin"
+
+        mp4_match = re.search(r'https://v1\.pinimg\.com/videos/[^"\'\s\\]+\.mp4', page_html)
+        if mp4_match:
+            v_url = mp4_match.group(0).replace("\\u002F", "/")
+            thumb_match = re.search(r'https://i\.pinimg\.com/[^"\'\s\\]+\.(?:jpg|jpeg|png|webp)', page_html, re.IGNORECASE)
+            thumbnail = thumb_match.group(0) if thumb_match else None
+            return ExtractionResponse(
+                success=True,
+                platform="pinterest",
+                id=pin_id,
+                title=title,
+                author="Pinterest",
+                duration=0,
+                thumbnail=thumbnail,
+                previewUrl=v_url,
+                mediaType="video",
+                formats={
+                    "video": [VideoFormat(formatId="video-hd", label="Pinterest Video (MP4)", ext="mp4", isDefault=True, progressive=True, rawVideoUrl=v_url)],
+                    "audio": [AudioFormat(formatId="mp3-320", label="Audio Track (MP3)", bitrate=320, ext="mp3", hasCoverArt=True, rawAudioUrl=v_url)],
+                },
+                subtitles=None,
+                items=None,
+                canDownloadAsZip=False,
+                directStreams={"title": title, "author": "Pinterest", "thumbnail": thumbnail, "video-hd": {"video_url": v_url}, "best_audio_url": v_url},
+            )
+
+        img_url = None
+        orig_match = re.search(r'https://i\.pinimg\.com/originals/[^"\'\s\\)]+\.(?:gif|jpg|jpeg|png|webp)', page_html, re.IGNORECASE)
+        if orig_match:
+            img_url = orig_match.group(0)
+        if not img_url:
+            sized_match = re.search(r'https://i\.pinimg\.com/(?:736x|564x|474x)/[^"\'\s\\)]+\.(?:gif|jpg|jpeg|png|webp)', page_html, re.IGNORECASE)
+            if sized_match:
+                img_url = re.sub(r"/(?:736x|564x|474x)/", "/originals/", sized_match.group(0))
+        if not img_url:
+            og_match = re.search(r'property=["\']og:image["\'][^>]+content=["\']([^"\']+)["\']', page_html, re.IGNORECASE)
+            if og_match:
+                img_url = html_lib.unescape(og_match.group(1))
+        if not img_url:
+            return None
+
+        return self._build_image_or_gif_response({"grid_title": title, "images": {"orig": {"url": img_url}}}, pin_id)
 
     def _build_video_response(
         self,
@@ -391,14 +445,16 @@ class PinterestExtractor(BaseExtractor):
         if not img_url:
             raise ValueError("This pin has no downloadable image or video")
 
-        # Detect animated GIF
+        # Detect animated GIF or exact image extension
+        url_ext_match = re.search(r"\.(gif|png|webp|jpe?g)(?:\?|$)", img_url, re.IGNORECASE)
+        url_ext = url_ext_match.group(1).lower().replace("jpeg", "jpg") if url_ext_match else "jpg"
         is_gif = (
-            img_url.lower().endswith(".gif")
+            url_ext == "gif"
             or (pin_data or {}).get("is_animated") is True
             or "gif" in str((pin_data or {}).get("type", "")).lower()
         )
 
-        media_ext = "gif" if is_gif else "jpg"
+        media_ext = "gif" if is_gif else url_ext
         media_type = "photo"
 
         # Provide selectable photo formats

@@ -406,6 +406,7 @@ async function fetchYouTubeCliptoFallback(rawUrl, videoId) {
   if (!res || !res.ok) return null;
   const data = await res.json().catch(() => null);
   if (!data?.success || !Array.isArray(data.medias) || data.medias.length === 0) return null;
+  if (/^unknown\s+\w+.*id\b/i.test(String(data.title || ''))) return null;
 
   const byHeight = new Map();
   for (const m of data.medias) {
@@ -721,7 +722,7 @@ async function extractPinterest(rawUrl) {
   }
   const html = await res.text();
   const titleMatch = html.match(/<title[^>]*>([^<]+)<\/title>/i);
-  const title = (titleMatch?.[1] || 'Pinterest Pin').replace(/\s*\|\s*Pinterest.*$/i, '').trim();
+  const title = decodeHtmlEntities(titleMatch?.[1] || 'Pinterest Pin').replace(/\s*\|\s*Pinterest.*$/i, '').trim();
 
   // Check for pin video first
   const mp4Matches = html.match(/https:\/\/v1\.pinimg\.com\/videos\/[^"'\s\\]+\.mp4/g);
@@ -940,6 +941,7 @@ async function fetchCliptoSocialFallback(rawUrl, platform) {
   if (!res || !res.ok) return null;
   const data = await res.json().catch(() => null);
   if (!data?.success || !Array.isArray(data.medias) || data.medias.length === 0) return null;
+  if (/^unknown\s+\w+.*id\b/i.test(String(data.title || ''))) return null;
 
   const videos = data.medias.filter((m) => (m.type === 'video' || !m.type) && m.url && !/\.(?:jpg|jpeg|png|webp)(?:\?|$)/i.test(m.url));
   const images = data.medias.filter((m) => m.type === 'image' && m.url);
@@ -1472,9 +1474,10 @@ async function extractInstagramProfile(username) {
     extractMetaTag(gbotHtml, 'og:title') ||
     extractMetaTag(threadsHtml, 'og:title') ||
     mlTitle;
+  const isGenericTitle = (t) => !t || /^(?:login\b.*instagram|instagram|threads)$/i.test(t.trim());
   const title = fullName
     ? `${fullName} (@${username})`
-    : rawTitle && rawTitle !== 'Instagram' && rawTitle !== 'Threads'
+    : !isGenericTitle(rawTitle)
       ? rawTitle
       : `@${username} Profile Picture`;
 
