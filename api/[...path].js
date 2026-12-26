@@ -16,6 +16,7 @@ import {
   ANDROID_UA,
   IOS_UA,
   BROWSER_UA,
+  decodeHtmlEntities,
   timedTextXmlToSrt,
   extractMetaTags,
   extractMetaTag,
